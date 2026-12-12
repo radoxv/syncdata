@@ -151,7 +151,26 @@ pub fn (p &ConflictProvenance) clone() !ConflictProvenance {
 	if !p.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized conflict provenance')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut sup := if p.superseded.len > 0 {
+		[]BranchProvenance{len: p.superseded.len, cap: p.superseded.len}
+	} else {
+		[]BranchProvenance{}
+	}
+	for i in 0 .. p.superseded.len {
+		sup[i] = p.superseded[i]
+	}
+	return ConflictProvenance{
+		schema_val:   p.schema_val
+		strategy_val: p.strategy_val
+		chosen_idx:   p.chosen_idx
+		resolver_val: p.resolver_val
+		resolved_ts:  p.resolved_ts
+		initialized:  true
+		domain:       clone_string(p.domain)
+		key_buf:      clone_bytes(p.key_buf)
+		reason_str:   clone_string(p.reason_str)
+		superseded:   sup
+	}
 }
 
 // destroy frees p's owned buffers idempotently under -gc none.
@@ -277,7 +296,57 @@ pub fn (c &Conflict) resolve(choice ResolutionChoice) !ResolvedConflict {
 	if choice.strategy == .choose_branch && choice.branch_index >= c.branches.len {
 		return errors.new_literal(err_invalid_resolution, .invalid_input, 'branch_index out of bounds for conflict')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut is_tomb := false
+	mut val_buf := []u8{}
+	mut chosen_idx := -1
+	match choice.strategy {
+		.unset {
+			return errors.new_literal(err_invalid_resolution, .invalid_input, 'unset resolution strategy')
+		}
+		.choose_branch {
+			chosen_idx = choice.branch_index
+			b := &c.branches[choice.branch_index]
+			is_tomb = b.is_tombstone
+			if !b.is_tombstone {
+				val_buf = clone_bytes(b.value)
+			}
+		}
+		.custom_value {
+			is_tomb = false
+			val_buf = clone_bytes(choice.custom_value)
+		}
+		.keep_tombstone {
+			is_tomb = true
+		}
+	}
+	mut sup := []BranchProvenance{len: c.branches.len, cap: c.branches.len}
+	for i in 0 .. c.branches.len {
+		b := &c.branches[i]
+		sup[i] = BranchProvenance{
+			origin:       b.origin
+			dot:          b.dot
+			hlc:          b.hlc
+			is_tombstone: b.is_tombstone
+		}
+	}
+	prov := ConflictProvenance{
+		schema_val:   c.schema_val
+		strategy_val: choice.strategy
+		chosen_idx:   chosen_idx
+		resolver_val: choice.resolver
+		resolved_ts:  choice.resolved_at
+		initialized:  true
+		domain:       clone_string(c.domain)
+		key_buf:      clone_bytes(c.key_buf)
+		reason_str:   clone_string(choice.reason)
+		superseded:   sup
+	}
+	return ResolvedConflict{
+		tombstone_val: is_tomb
+		initialized:   true
+		value_buf:     val_buf
+		prov:          prov
+	}
 }
 
 // destroy frees c's owned domain, key, and branch buffers idempotently under -gc none.

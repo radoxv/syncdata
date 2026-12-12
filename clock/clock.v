@@ -4,6 +4,7 @@
 module clock
 
 import base.errors
+import codec
 import memory
 
 // Local stable error codes for module syncdata.clock (250000..250999).
@@ -213,7 +214,11 @@ mut:
 // new_lamport_clock constructs a validated LamportClock starting at counter 0.
 pub fn new_lamport_clock(cfg LamportClockConfig) !LamportClock {
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return LamportClock{
+		cfg:         cfg
+		initialized: true
+		cnt:         0
+	}
 }
 
 // is_initialized reports whether c was constructed by new_lamport_clock and not destroyed.
@@ -237,7 +242,17 @@ pub fn (mut c LamportClock) tick() !LamportTimestamp {
 	if !c.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized lamport clock')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if c.cnt >= c.cfg.max_counter {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'lamport clock max_counter reached')
+	}
+	if c.cnt == max_u64 {
+		return errors.new_literal(err_overflow, .invalid_input, 'lamport clock counter overflow')
+	}
+	c.cnt += 1
+	return LamportTimestamp{
+		cnt:     c.cnt
+		replica: c.cfg.replica_id.val
+	}
 }
 
 // receive merges remote into c as max(local, remote.counter) + 1 and returns the new timestamp.
@@ -249,7 +264,18 @@ pub fn (mut c LamportClock) receive(remote LamportTimestamp) !LamportTimestamp {
 	if !remote.is_valid() {
 		return errors.new_literal(err_invalid_timestamp, .invalid_input, 'invalid remote lamport timestamp')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	m := if c.cnt > remote.cnt { c.cnt } else { remote.cnt }
+	if m >= c.cfg.max_counter {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'lamport clock max_counter reached')
+	}
+	if m == max_u64 {
+		return errors.new_literal(err_overflow, .invalid_input, 'lamport clock counter overflow')
+	}
+	c.cnt = m + 1
+	return LamportTimestamp{
+		cnt:     c.cnt
+		replica: c.cfg.replica_id.val
+	}
 }
 
 // destroy resets c idempotently.
@@ -288,10 +314,62 @@ mut:
 	entries []VectorClockEntry
 }
 
+fn clock_codec_limits(max_bytes u64, max_elems int) codec.Limits {
+	return codec.Limits{
+		max_frame_bytes:   if max_bytes > 0 { max_bytes } else { 1 }
+		max_nesting_depth: 1
+		max_elements:      if max_elems > 0 { max_elems } else { 1 }
+		max_string_bytes:  1
+	}
+}
+
+fn read_u8_corrupt(mut r codec.Reader) !u8 {
+	return r.read_u8() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'unexpected EOF reading byte')
+	}
+}
+
+fn read_u32_le_corrupt(mut r codec.Reader) !u32 {
+	return r.read_u32_le() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'unexpected EOF reading u32')
+	}
+}
+
+fn read_u64_le_corrupt(mut r codec.Reader) !u64 {
+	return r.read_u64_le() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'unexpected EOF reading u64')
+	}
+}
+
+fn vc_find_idx(entries []VectorClockEntry, replica_val u64) (int, bool) {
+	mut lo := 0
+	mut hi := entries.len
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		v := entries[mid].replica_id.val
+		if v == replica_val {
+			return mid, true
+		}
+		if v < replica_val {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo, false
+}
+
 // new_vector_clock constructs an empty bounded VectorClock.
 pub fn new_vector_clock(cfg VectorClockConfig) !VectorClock {
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	return VectorClock{
+		cfg:         cfg
+		initialized: true
+		entries:     []VectorClockEntry{}
+	}
 }
 
 // is_initialized reports whether vc was constructed validly and not destroyed.
@@ -314,10 +392,9 @@ pub fn (vc &VectorClock) get(replica ReplicaId) u64 {
 	if !vc.initialized || !replica.is_valid() {
 		return 0
 	}
-	for e in vc.entries {
-		if e.replica_id.val == replica.val {
-			return e.counter
-		}
+	idx, found := vc_find_idx(vc.entries, replica.val)
+	if found {
+		return vc.entries[idx].counter
 	}
 	return 0
 }
@@ -331,7 +408,47 @@ pub fn (mut vc VectorClock) increment(replica ReplicaId) !Dot {
 	if !replica.is_valid() {
 		return errors.new_literal(err_invalid_replica_id, .invalid_input, 'invalid replica id')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	idx, found := vc_find_idx(vc.entries, replica.val)
+	if found {
+		cur := vc.entries[idx].counter
+		if cur >= vc.cfg.max_counter {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'vector clock max_counter reached')
+		}
+		if cur == max_u64 {
+			return errors.new_literal(err_overflow, .invalid_input, 'vector clock counter overflow')
+		}
+		next_cnt := cur + 1
+		vc.entries[idx] = VectorClockEntry{
+			replica_id: replica
+			counter:    next_cnt
+		}
+		return Dot{
+			replica: replica.val
+			cnt:     next_cnt
+		}
+	}
+	if vc.entries.len >= vc.cfg.max_replicas {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'vector clock max_replicas reached')
+	}
+	mut next := []VectorClockEntry{len: vc.entries.len + 1}
+	for i in 0 .. idx {
+		next[i] = vc.entries[i]
+	}
+	next[idx] = VectorClockEntry{
+		replica_id: replica
+		counter:    1
+	}
+	for i in idx .. vc.entries.len {
+		next[i + 1] = vc.entries[i]
+	}
+	if vc.entries.cap > 0 {
+		unsafe { vc.entries.free() }
+	}
+	vc.entries = next
+	return Dot{
+		replica: replica.val
+		cnt:     1
+	}
 }
 
 // observe advances vc[dot.replica] to max(vc[dot.replica], dot.counter).
@@ -343,7 +460,41 @@ pub fn (mut vc VectorClock) observe(dot Dot) ! {
 	if !dot.is_valid() {
 		return errors.new_literal(err_invalid_dot, .invalid_input, 'invalid dot')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if dot.cnt > vc.cfg.max_counter {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'dot counter exceeds max_counter')
+	}
+	idx, found := vc_find_idx(vc.entries, dot.replica)
+	if found {
+		if dot.cnt > vc.entries[idx].counter {
+			vc.entries[idx] = VectorClockEntry{
+				replica_id: ReplicaId{
+					val: dot.replica
+				}
+				counter:    dot.cnt
+			}
+		}
+		return
+	}
+	if vc.entries.len >= vc.cfg.max_replicas {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'vector clock max_replicas reached')
+	}
+	mut next := []VectorClockEntry{len: vc.entries.len + 1}
+	for i in 0 .. idx {
+		next[i] = vc.entries[i]
+	}
+	next[idx] = VectorClockEntry{
+		replica_id: ReplicaId{
+			val: dot.replica
+		}
+		counter:    dot.cnt
+	}
+	for i in idx .. vc.entries.len {
+		next[i + 1] = vc.entries[i]
+	}
+	if vc.entries.cap > 0 {
+		unsafe { vc.entries.free() }
+	}
+	vc.entries = next
 }
 
 // merge computes the pointwise maximum of vc and other in place (associative,
@@ -353,7 +504,89 @@ pub fn (mut vc VectorClock) merge(other &VectorClock) ! {
 	if !vc.initialized || !other.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized vector clock')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut i := 0
+	mut j := 0
+	mut total := 0
+	for i < vc.entries.len && j < other.entries.len {
+		a := vc.entries[i]
+		b := other.entries[j]
+		if a.replica_id.val < b.replica_id.val {
+			if a.counter > vc.cfg.max_counter {
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'merged counter exceeds max_counter')
+			}
+			i++
+		} else if b.replica_id.val < a.replica_id.val {
+			if b.counter > vc.cfg.max_counter {
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'merged counter exceeds max_counter')
+			}
+			j++
+		} else {
+			m := if a.counter > b.counter { a.counter } else { b.counter }
+			if m > vc.cfg.max_counter {
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'merged counter exceeds max_counter')
+			}
+			i++
+			j++
+		}
+		total++
+	}
+	for i < vc.entries.len {
+		if vc.entries[i].counter > vc.cfg.max_counter {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'merged counter exceeds max_counter')
+		}
+		i++
+		total++
+	}
+	for j < other.entries.len {
+		if other.entries[j].counter > vc.cfg.max_counter {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'merged counter exceeds max_counter')
+		}
+		j++
+		total++
+	}
+	if total > vc.cfg.max_replicas {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'merged vector clock exceeds max_replicas')
+	}
+	if total == 0 {
+		return
+	}
+	mut merged := []VectorClockEntry{len: total}
+	i = 0
+	j = 0
+	mut k := 0
+	for i < vc.entries.len && j < other.entries.len {
+		a := vc.entries[i]
+		b := other.entries[j]
+		if a.replica_id.val < b.replica_id.val {
+			merged[k] = a
+			i++
+		} else if b.replica_id.val < a.replica_id.val {
+			merged[k] = b
+			j++
+		} else {
+			merged[k] = VectorClockEntry{
+				replica_id: a.replica_id
+				counter:    if a.counter > b.counter { a.counter } else { b.counter }
+			}
+			i++
+			j++
+		}
+		k++
+	}
+	for i < vc.entries.len {
+		merged[k] = vc.entries[i]
+		i++
+		k++
+	}
+	for j < other.entries.len {
+		merged[k] = other.entries[j]
+		j++
+		k++
+	}
+	if vc.entries.cap > 0 {
+		unsafe { vc.entries.free() }
+	}
+	vc.entries = merged
 }
 
 // compare returns the exact CausalOrder partial relation between vc and other.
@@ -361,7 +594,48 @@ pub fn (vc &VectorClock) compare(other &VectorClock) !CausalOrder {
 	if !vc.initialized || !other.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized vector clock')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut lt := false
+	mut gt := false
+	mut i := 0
+	mut j := 0
+	for i < vc.entries.len && j < other.entries.len {
+		a := vc.entries[i]
+		b := other.entries[j]
+		if a.replica_id.val < b.replica_id.val {
+			gt = true
+			i++
+		} else if b.replica_id.val < a.replica_id.val {
+			lt = true
+			j++
+		} else {
+			if a.counter < b.counter {
+				lt = true
+			} else if a.counter > b.counter {
+				gt = true
+			}
+			i++
+			j++
+		}
+		if lt && gt {
+			return .concurrent
+		}
+	}
+	if i < vc.entries.len {
+		gt = true
+	}
+	if j < other.entries.len {
+		lt = true
+	}
+	if lt && gt {
+		return .concurrent
+	}
+	if lt {
+		return .happens_before
+	}
+	if gt {
+		return .happens_after
+	}
+	return .equal
 }
 
 // dominates reports whether vc >= other pointwise (.equal or .happens_after).
@@ -375,7 +649,22 @@ pub fn (vc &VectorClock) clone() !VectorClock {
 	if !vc.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized vector clock')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if vc.entries.len == 0 {
+		return VectorClock{
+			cfg:         vc.cfg
+			initialized: true
+			entries:     []VectorClockEntry{}
+		}
+	}
+	mut cloned := []VectorClockEntry{len: vc.entries.len}
+	for i in 0 .. vc.entries.len {
+		cloned[i] = vc.entries[i]
+	}
+	return VectorClock{
+		cfg:         vc.cfg
+		initialized: true
+		entries:     cloned
+	}
 }
 
 // entries_copy_into copies vc's sorted entries into dst and returns the count written.
@@ -387,7 +676,10 @@ pub fn (vc &VectorClock) entries_copy_into(mut dst []VectorClockEntry) !int {
 	if dst.len < vc.entries.len {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for vector clock entries')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	for i in 0 .. vc.entries.len {
+		dst[i] = vc.entries[i]
+	}
+	return vc.entries.len
 }
 
 // encoded_size returns the exact canonical binary size of vc in bytes (0 if uninitialized).
@@ -415,10 +707,22 @@ pub fn (vc &VectorClock) encode_into(mut dst []u8) !int {
 	if !vc.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized vector clock')
 	}
-	if dst.len < vc.encoded_size() {
+	sz := vc.encoded_size()
+	if sz <= 0 || dst.len < sz {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for vector clock')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut w := codec.new_writer_into(mut dst, .little, clock_codec_limits(u64(sz), vc.entries.len + 4))!
+	w.write_u8(u8(`S`))!
+	w.write_u8(u8(`V`))!
+	w.write_u8(u8(`C`))!
+	w.write_u8(u8(`1`))!
+	w.write_u32_le(u32(vc.entries.len))!
+	w.write_u32_le(0)!
+	for e in vc.entries {
+		w.write_u64_le(e.replica_id.val)!
+		w.write_u64_le(e.counter)!
+	}
+	return w.written_len()
 }
 
 // decode_vector_clock decodes and validates a canonical binary VectorClock under cfg.
@@ -427,7 +731,77 @@ pub fn decode_vector_clock(raw []u8, cfg VectorClockConfig) !VectorClock {
 	if raw.len < 12 {
 		return errors.new_literal(err_corrupt_encoding, .corrupt, 'truncated vector clock encoding')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut r := codec.new_reader(raw, .little, clock_codec_limits(u64(raw.len), cfg.max_replicas + 4)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'invalid vector clock encoding')
+	}
+	m0 := read_u8_corrupt(mut r)!
+	m1 := read_u8_corrupt(mut r)!
+	m2 := read_u8_corrupt(mut r)!
+	m3 := read_u8_corrupt(mut r)!
+	if m0 != u8(`S`) || m1 != u8(`V`) || m2 != u8(`C`) || m3 != u8(`1`) {
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'invalid vector clock magic')
+	}
+	count := read_u32_le_corrupt(mut r)!
+	flags := read_u32_le_corrupt(mut r)!
+	if flags != 0 {
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'non-zero vector clock flags')
+	}
+	if count > u32(cfg.max_replicas) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'decoded vector clock exceeds max_replicas')
+	}
+	entry_bytes := memory.checked_mul_u64(u64(count), 16) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'vector clock size overflow')
+	}
+	expected_bytes := memory.checked_add_u64(12, entry_bytes) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'vector clock size overflow')
+	}
+	if u64(raw.len) != expected_bytes {
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'vector clock byte length mismatch')
+	}
+	if count == 0 {
+		return VectorClock{
+			cfg:         cfg
+			initialized: true
+			entries:     []VectorClockEntry{}
+		}
+	}
+	mut entries := []VectorClockEntry{len: int(count)}
+	mut ok := false
+	defer {
+		if !ok && entries.cap > 0 {
+			unsafe { entries.free() }
+		}
+	}
+	mut prev_rep := u64(0)
+	for i in 0 .. int(count) {
+		rep_id := read_u64_le_corrupt(mut r)!
+		cnt := read_u64_le_corrupt(mut r)!
+		if rep_id == 0 || cnt == 0 {
+			return errors.new_literal(err_corrupt_encoding, .corrupt, 'zero replica or counter in vector clock')
+		}
+		if i > 0 && rep_id <= prev_rep {
+			return errors.new_literal(err_corrupt_encoding, .corrupt, 'non-canonical replica order in vector clock')
+		}
+		if cnt > cfg.max_counter {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'decoded counter exceeds max_counter')
+		}
+		prev_rep = rep_id
+		entries[i] = VectorClockEntry{
+			replica_id: ReplicaId{
+				val: rep_id
+			}
+			counter:    cnt
+		}
+	}
+	ok = true
+	return VectorClock{
+		cfg:         cfg
+		initialized: true
+		entries:     entries
+	}
 }
 
 // destroy releases vc's backing array idempotently under -gc none.

@@ -72,10 +72,72 @@ fn validate_voter_list(voters []u64, max_nodes int) ! {
 	}
 }
 
+fn sort_unique_u64_copy(src []u64) []u64 {
+	if src.len == 0 {
+		return []u64{}
+	}
+	mut out := []u64{len: src.len, cap: src.len}
+	for i in 0 .. src.len {
+		out[i] = src[i]
+	}
+	for i in 1 .. out.len {
+		key := out[i]
+		mut j := i - 1
+		for j >= 0 && out[j] > key {
+			out[j + 1] = out[j]
+			j--
+		}
+		out[j + 1] = key
+	}
+	return out
+}
+
+fn write_u16_le_at(mut dst []u8, off int, v u16) {
+	dst[off] = u8(v & u16(0xff))
+	dst[off + 1] = u8((v >> 8) & u16(0xff))
+}
+
+fn write_u32_le_at(mut dst []u8, off int, v u32) {
+	dst[off] = u8(v & u32(0xff))
+	dst[off + 1] = u8((v >> 8) & u32(0xff))
+	dst[off + 2] = u8((v >> 16) & u32(0xff))
+	dst[off + 3] = u8((v >> 24) & u32(0xff))
+}
+
+fn write_u64_le_at(mut dst []u8, off int, v u64) {
+	dst[off] = u8(v & u64(0xff))
+	dst[off + 1] = u8((v >> 8) & u64(0xff))
+	dst[off + 2] = u8((v >> 16) & u64(0xff))
+	dst[off + 3] = u8((v >> 24) & u64(0xff))
+	dst[off + 4] = u8((v >> 32) & u64(0xff))
+	dst[off + 5] = u8((v >> 40) & u64(0xff))
+	dst[off + 6] = u8((v >> 48) & u64(0xff))
+	dst[off + 7] = u8((v >> 56) & u64(0xff))
+}
+
+fn read_u16_le_at(src []u8, off int) u16 {
+	return u16(src[off]) | (u16(src[off + 1]) << 8)
+}
+
+fn read_u32_le_at(src []u8, off int) u32 {
+	return u32(src[off]) | (u32(src[off + 1]) << 8) | (u32(src[off + 2]) << 16) | (u32(src[off + 3]) << 24)
+}
+
+fn read_u64_le_at(src []u8, off int) u64 {
+	return u64(src[off]) | (u64(src[off + 1]) << 8) | (u64(src[off + 2]) << 16) | (u64(src[off + 3]) << 24) | (u64(src[off + 4]) << 32) | (u64(src[off + 5]) << 40) | (u64(src[off + 6]) << 48) | (u64(src[off + 7]) << 56)
+}
+
 // new_membership constructs a .simple Membership from voters (non-empty, unique, non-zero, <= max_nodes).
 pub fn new_membership(voters []u64, max_nodes int) !Membership {
 	validate_voter_list(voters, max_nodes)!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	old_v := sort_unique_u64_copy(voters)
+	return Membership{
+		phase_val:   .simple
+		max_n:       max_nodes
+		initialized: true
+		old_voters:  old_v
+		new_voters:  []u64{}
+	}
 }
 
 // is_valid reports whether m is initialized with a non-unset phase.
@@ -147,13 +209,42 @@ pub fn (m &Membership) has_quorum(ack_nodes []u64) bool {
 	if !m.is_valid() || ack_nodes.len == 0 {
 		return false
 	}
-	return false
+	mut old_hits := 0
+	for ov in m.old_voters {
+		for ack in ack_nodes {
+			if ack == ov {
+				old_hits++
+				break
+			}
+		}
+	}
+	if old_hits <= m.old_voters.len / 2 {
+		return false
+	}
+	if m.phase_val == .joint {
+		if m.new_voters.len == 0 {
+			return false
+		}
+		mut new_hits := 0
+		for nv in m.new_voters {
+			for ack in ack_nodes {
+				if ack == nv {
+					new_hits++
+					break
+				}
+			}
+		}
+		if new_hits <= m.new_voters.len / 2 {
+			return false
+		}
+	}
+	return true
 }
 
 // begin_joint_change transitions a .simple Membership into a .joint (C_old,new) Membership.
 // Fails with err_membership_in_progress if m is already .joint, or err_invalid_membership
 // on invalid next_voters. Does not mutate m.
-pub fn (m &Membership) begin_joint_change(next_voters []u64) !Membership {
+pub fn (m Membership) begin_joint_change(next_voters []u64) !Membership {
 	if !m.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized membership')
 	}
@@ -161,19 +252,34 @@ pub fn (m &Membership) begin_joint_change(next_voters []u64) !Membership {
 		return errors.new_literal(err_membership_in_progress, .conflict, 'joint membership change already in progress')
 	}
 	validate_voter_list(next_voters, m.max_n)!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	old_v := sort_unique_u64_copy(m.old_voters)
+	new_v := sort_unique_u64_copy(next_voters)
+	return Membership{
+		phase_val:   .joint
+		max_n:       m.max_n
+		initialized: true
+		old_voters:  old_v
+		new_voters:  new_v
+	}
 }
 
 // finalize_joint_change completes a .joint transition into a .simple Membership over C_new.
 // Fails with err_membership_not_joint if m is not .joint. Does not mutate m.
-pub fn (m &Membership) finalize_joint_change() !Membership {
+pub fn (m Membership) finalize_joint_change() !Membership {
 	if !m.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized membership')
 	}
 	if m.phase_val != .joint {
 		return errors.new_literal(err_membership_not_joint, .conflict, 'membership is not in joint phase')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	old_v := sort_unique_u64_copy(m.new_voters)
+	return Membership{
+		phase_val:   .simple
+		max_n:       m.max_n
+		initialized: true
+		old_voters:  old_v
+		new_voters:  []u64{}
+	}
 }
 
 // verify_quorum_overlap checks whether two valid quorums q1 and q2 under m (or across
@@ -182,17 +288,33 @@ pub fn (m &Membership) verify_quorum_overlap(q1 []u64, q2 []u64) !bool {
 	if !m.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized membership')
 	}
-	_ = q1
-	_ = q2
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	for a in q1 {
+		if !m.contains_voter(a) {
+			continue
+		}
+		for b in q2 {
+			if a == b {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // clone returns an independent owned copy of m.
-pub fn (m &Membership) clone() !Membership {
+pub fn (m Membership) clone() !Membership {
 	if !m.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized membership')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	old_v := sort_unique_u64_copy(m.old_voters)
+	new_v := sort_unique_u64_copy(m.new_voters)
+	return Membership{
+		phase_val:   m.phase_val
+		max_n:       m.max_n
+		initialized: true
+		old_voters:  old_v
+		new_voters:  new_v
+	}
 }
 
 // encoded_size returns the canonical binary byte length of m (0 if uninitialized or overflow).
@@ -223,10 +345,29 @@ pub fn (m &Membership) encode_into(mut dst []u8) !int {
 	if !m.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized membership')
 	}
-	if dst.len < m.encoded_size() {
+	sz := m.encoded_size()
+	if sz <= 0 || dst.len < sz {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for membership')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	dst[0] = `S`
+	dst[1] = `M`
+	dst[2] = `B`
+	dst[3] = `1`
+	dst[4] = if m.phase_val == .joint { u8(2) } else { u8(1) }
+	dst[5] = 0
+	write_u16_le_at(mut dst, 6, 0)
+	write_u32_le_at(mut dst, 8, u32(m.old_voters.len))
+	write_u32_le_at(mut dst, 12, u32(m.new_voters.len))
+	mut off := 16
+	for v in m.old_voters {
+		write_u64_le_at(mut dst, off, v)
+		off += 8
+	}
+	for v in m.new_voters {
+		write_u64_le_at(mut dst, off, v)
+		off += 8
+	}
+	return sz
 }
 
 // decode_membership validates and decodes a canonical binary Membership bounded by max_nodes.
@@ -237,7 +378,70 @@ pub fn decode_membership(raw []u8, max_nodes int) !Membership {
 	if raw.len < 16 {
 		return errors.new_literal(err_corrupt_encoding, .corrupt, 'truncated membership encoding')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if raw[0] != `S` || raw[1] != `M` || raw[2] != `B` || raw[3] != `1` {
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'invalid membership magic')
+	}
+	phase_b := raw[4]
+	if (phase_b != 1 && phase_b != 2) || raw[5] != 0 || read_u16_le_at(raw, 6) != 0 {
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'invalid membership header')
+	}
+	old_len := read_u32_le_at(raw, 8)
+	new_len := read_u32_le_at(raw, 12)
+	if old_len == 0 || old_len > u32(max_nodes) {
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'invalid membership old_len')
+	}
+	if phase_b == 1 && new_len != 0 {
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'simple membership must have new_len == 0')
+	}
+	if phase_b == 2 && (new_len == 0 || new_len > u32(max_nodes)) {
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'invalid joint membership new_len')
+	}
+	expected := u64(16) + (u64(old_len) + u64(new_len)) * u64(8)
+	if u64(raw.len) != expected {
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'membership length mismatch')
+	}
+	mut old_v := []u64{len: int(old_len), cap: int(old_len)}
+	mut ok := false
+	mut new_v := []u64{len: int(new_len), cap: int(new_len)}
+	defer {
+		if !ok {
+			if old_v.cap > 0 {
+				unsafe { old_v.free() }
+			}
+			if new_v.cap > 0 {
+				unsafe { new_v.free() }
+			}
+		}
+	}
+	mut off := 16
+	mut prev := u64(0)
+	for i in 0 .. int(old_len) {
+		v := read_u64_le_at(raw, off)
+		if v == 0 || (i > 0 && v <= prev) {
+			return errors.new_literal(err_corrupt_encoding, .corrupt, 'unsorted or zero voter in old_voters')
+		}
+		old_v[i] = v
+		prev = v
+		off += 8
+	}
+	prev = 0
+	for i in 0 .. int(new_len) {
+		v := read_u64_le_at(raw, off)
+		if v == 0 || (i > 0 && v <= prev) {
+			return errors.new_literal(err_corrupt_encoding, .corrupt, 'unsorted or zero voter in new_voters')
+		}
+		new_v[i] = v
+		prev = v
+		off += 8
+	}
+	ok = true
+	return Membership{
+		phase_val:   if phase_b == 2 { MembershipPhase.joint } else { MembershipPhase.simple }
+		max_n:       max_nodes
+		initialized: true
+		old_voters:  old_v
+		new_voters:  new_v
+	}
 }
 
 // destroy frees m's owned voter slices idempotently under -gc none.

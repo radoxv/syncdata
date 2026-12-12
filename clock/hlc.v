@@ -3,6 +3,8 @@
 module clock
 
 import base.errors
+import codec
+import memory
 import sync
 
 // hybrid_timestamp_bytes is the exact canonical binary length of HybridTimestamp.
@@ -106,7 +108,11 @@ pub fn (t HybridTimestamp) encode_into(mut dst []u8) !int {
 	if dst.len < hybrid_timestamp_bytes {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for hybrid timestamp')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut w := codec.new_writer_into(mut dst, .little, clock_codec_limits(hybrid_timestamp_bytes, 4))!
+	w.write_u64_le(t.phys_ns)!
+	w.write_u32_le(t.log_c)!
+	w.write_u64_le(t.replica)!
+	return w.written_len()
 }
 
 // decode_hybrid_timestamp validates and decodes a canonical 20-byte HybridTimestamp.
@@ -114,7 +120,22 @@ pub fn decode_hybrid_timestamp(raw []u8) !HybridTimestamp {
 	if raw.len != hybrid_timestamp_bytes {
 		return errors.new_literal(err_corrupt_encoding, .corrupt, 'invalid hybrid timestamp byte length')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut r := codec.new_reader(raw, .little, clock_codec_limits(hybrid_timestamp_bytes, 4)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'invalid hybrid timestamp encoding')
+	}
+	phys_ns := read_u64_le_corrupt(mut r)!
+	log_c := read_u32_le_corrupt(mut r)!
+	replica := read_u64_le_corrupt(mut r)!
+	if replica == 0 {
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'zero replica id in hybrid timestamp')
+	}
+	return HybridTimestamp{
+		phys_ns:     phys_ns
+		log_c:       log_c
+		replica:     replica
+		initialized: true
+	}
 }
 
 // physical_ns_from_unix converts a non-negative Unix (unix_sec, nsec) pair into
@@ -123,7 +144,15 @@ pub fn physical_ns_from_unix(unix_sec i64, nsec int) !u64 {
 	if unix_sec < 0 || nsec < 0 || nsec > 999_999_999 {
 		return errors.new_literal(err_invalid_timestamp, .invalid_input, 'invalid unix timestamp components')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	sec_ns := memory.checked_mul_u64(u64(unix_sec), 1_000_000_000) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'unix seconds overflow u64 nanoseconds')
+	}
+	total := memory.checked_add_u64(sec_ns, u64(nsec)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'unix timestamp overflow u64 nanoseconds')
+	}
+	return total
 }
 
 // HybridClockConfig configures replica identity, skew ceiling, logical ceiling, and SkewPolicy.
@@ -166,8 +195,17 @@ mut:
 // new_hybrid_clock constructs a validated HybridClock initialized at initial_physical_ns.
 pub fn new_hybrid_clock(cfg HybridClockConfig, initial_physical_ns u64) !HybridClock {
 	cfg.validate()!
-	_ = initial_physical_ns
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mtx := sync.new_mutex()
+	st := &HybridClockState{
+		mtx:   mtx
+		cfg:   cfg
+		l_ns:  initial_physical_ns
+		log_c: 0
+	}
+	return HybridClock{
+		initialized: true
+		st:          st
+	}
 }
 
 // is_initialized reports whether c was constructed validly and not destroyed.
@@ -205,8 +243,37 @@ pub fn (mut c HybridClock) tick(physical_ns u64) !HybridTimestamp {
 	if !c.is_initialized() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized hybrid clock')
 	}
-	_ = physical_ns
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	c.st.mtx.lock()
+	defer {
+		c.st.mtx.unlock()
+	}
+	l_prev := c.st.l_ns
+	log_prev := c.st.log_c
+	mut l_next := l_prev
+	mut log_next := u32(0)
+	if physical_ns > l_prev {
+		l_next = physical_ns
+		log_next = 0
+	} else {
+		if c.st.cfg.skew_policy == .strict_reject {
+			if l_prev > physical_ns && l_prev - physical_ns > c.st.cfg.max_skew_ns {
+				return errors.new_literal(err_clock_skew_exceeded, .conflict, 'local physical clock drifted behind HLC beyond max_skew_ns')
+			}
+		}
+		if log_prev >= c.st.cfg.max_logical {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'HLC logical counter reached max_logical')
+		}
+		l_next = l_prev
+		log_next = log_prev + 1
+	}
+	c.st.l_ns = l_next
+	c.st.log_c = log_next
+	return HybridTimestamp{
+		phys_ns:     l_next
+		log_c:       log_next
+		replica:     c.st.cfg.replica_id.val
+		initialized: true
+	}
 }
 
 // receive merges remote into c given current physical_ns, producing a timestamp strictly
@@ -220,8 +287,55 @@ pub fn (mut c HybridClock) receive(remote HybridTimestamp, physical_ns u64) !Hyb
 	if !remote.is_valid() {
 		return errors.new_literal(err_invalid_timestamp, .invalid_input, 'invalid remote hybrid timestamp')
 	}
-	_ = physical_ns
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	c.st.mtx.lock()
+	defer {
+		c.st.mtx.unlock()
+	}
+	if remote.phys_ns > physical_ns && remote.phys_ns - physical_ns > c.st.cfg.max_skew_ns {
+		return errors.new_literal(err_clock_skew_exceeded, .conflict, 'remote HLC physical time exceeds max_skew_ns')
+	}
+	l_prev := c.st.l_ns
+	log_prev := c.st.log_c
+	mut l_next := l_prev
+	if remote.phys_ns > l_next {
+		l_next = remote.phys_ns
+	}
+	if physical_ns > l_next {
+		l_next = physical_ns
+	}
+	if c.st.cfg.skew_policy == .strict_reject {
+		if l_next > physical_ns && l_next - physical_ns > c.st.cfg.max_skew_ns {
+			return errors.new_literal(err_clock_skew_exceeded, .conflict, 'HLC physical time exceeds max_skew_ns')
+		}
+	}
+	mut log_next := u32(0)
+	if l_next == l_prev && l_next == remote.phys_ns {
+		max_l := if log_prev > remote.log_c { log_prev } else { remote.log_c }
+		if max_l >= c.st.cfg.max_logical {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'HLC logical counter reached max_logical')
+		}
+		log_next = max_l + 1
+	} else if l_next == l_prev {
+		if log_prev >= c.st.cfg.max_logical {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'HLC logical counter reached max_logical')
+		}
+		log_next = log_prev + 1
+	} else if l_next == remote.phys_ns {
+		if remote.log_c >= c.st.cfg.max_logical {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'HLC logical counter reached max_logical')
+		}
+		log_next = remote.log_c + 1
+	} else {
+		log_next = 0
+	}
+	c.st.l_ns = l_next
+	c.st.log_c = log_next
+	return HybridTimestamp{
+		phys_ns:     l_next
+		log_c:       log_next
+		replica:     c.st.cfg.replica_id.val
+		initialized: true
+	}
 }
 
 // destroy releases c's mutex and heap-pinned state idempotently under -gc none.

@@ -54,11 +54,20 @@ deterministic cluster simulator (`ClusterSim` built on `radoxv/simulation`):
     vs explicit `.local_stale_read` (`is_linearizable == false`)
   - `tick_election() !`, `tick_heartbeat() !`, `step(msg &RpcMessage) !`,
     `sync() !`, `outbound_count()`, `pop_outbound() !(RpcMessage, bool)`
-  - `next_committed_entry() !(LogEntry, bool)` & `ack_applied(index u64) !`
-    (explicitly separating log delivery from host state-machine application)
+  - `next_committed_entry() !(LogEntry, bool)`,
+    `pending_snapshot() !(ReplicaSnapshot, bool)`, and `ack_applied(index u64) !`
+    (explicitly separating log/snapshot persistence from host state-machine
+    application and blocking linearizable reads and subsequent entry delivery
+    until the host restores and acknowledges any installed snapshot)
   - `create_snapshot(state_bytes []u8) !ReplicaSnapshot` &
-    `install_snapshot(snap &ReplicaSnapshot) !bool`
+    `install_snapshot(snap &ReplicaSnapshot) !bool` (compacting the backing
+    `storage.journal.Journal` via an atomic checkpoint)
   - `copy_journal_bytes_into(mut dst []u8) !int`
+  - **File-backed durability barrier:** `open_replicated_log_file` and
+    `open_raft_replica_file` require synchronous durability (`.fsync_data` or
+    `.fsync_full`), rejecting `.buffered_write` fail-closed; under in-memory
+    `.buffered_write`, `pop_outbound()` refuses to release RPCs until `sync()`
+    flushes the backing journal.
 - `ClusterSim` — mandatory deterministic multi-node Raft simulator (bounded by
   `pub const max_sim_nodes = 16`, zero hidden defaults) built on
   `simulation.VirtualClock`, `simulation.SimNet`, `simulation.FaultInjector`,

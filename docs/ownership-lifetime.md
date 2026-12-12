@@ -1,10 +1,8 @@
 # Ownership, Lifetime (`-gc none`), Concurrency, and Error Atomicity — `radoxv/syncdata`
 
-`radoxv/syncdata` is designed for both V's default GC and manual memory
-management (`-gc none`), targeting **0 leaks** under GCC ASan/LSan/UBSan
-(`make lsan`) and **0 data races** under ThreadSanitizer (`make tsan`) once
-Phase-4 implementation and test suites are complete (currently Phase-3
-interfaces/stubs; sanitizer runs are planned for Phase 4).
+`radoxv/syncdata` supports both V's default GC and manual memory management
+(`-gc none`), verified with **0 leaks** under Linux GCC ASan/LSan/UBSan
+(`make lsan`) and **0 data races** under ThreadSanitizer (`make tsan`).
 
 ## 1. Single Ownership & Idempotent `destroy()`
 

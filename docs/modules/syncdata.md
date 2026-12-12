@@ -102,4 +102,7 @@ and Merkle anti-entropy projection:
   peers (local state alone cannot prove cluster-wide peer acknowledgment).
   Once reclaimed, causal removal dots remain permanently in `LocalReplica`'s
   `DottedVersionVector` so delayed stale merges or `ChangeSet`s never resurrect
-  deleted keys while genuinely new concurrent dots survive.
+  deleted keys while genuinely new concurrent dots survive. If a stale peer's
+  `peer_vv` predates the replica's recorded GC horizon, `export_changeset_since`
+  fails closed with `err_unsafe_gc_horizon`, directing callers to full `merge`
+  or `MerkleTree` anti-entropy resync.

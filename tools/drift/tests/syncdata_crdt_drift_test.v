@@ -1,0 +1,821 @@
+module main
+
+import base.errors
+import drift_v
+import syncdata
+import syncdata.clock
+import x.json2
+
+fn cat_name(c errors.Code) string {
+	return errors.code_name(c)
+}
+
+fn max_i64_join(a i64, b i64, _ voidptr) !i64 {
+	return if a > b { a } else { b }
+}
+
+fn drift_ts(phys u64, log u32, rep u64) !clock.HybridTimestamp {
+	r := clock.new_replica_id(rep)!
+	return clock.new_hybrid_timestamp(phys, log, r)
+}
+
+fn str_to_bytes(s string) []u8 {
+	if s == '' {
+		return []u8{}
+	}
+	mut out := []u8{len: s.len, cap: s.len}
+	for i in 0 .. s.len {
+		out[i] = s[i]
+	}
+	return out
+}
+
+fn run_syncdata_crdt_case(mut ctx drift_v.DriftContext, case_id string) ! {
+	op := ctx.when_str(case_id, 'operation')!
+	mut ok := true
+	mut err_code := ''
+	mut category := ''
+	mut cat_sec := ''
+	mut int_out := i64(0)
+	mut int_sec := i64(0)
+	mut int_tert := i64(0)
+	mut bool_out := false
+	mut bool_sec := false
+	mut bool_tert := false
+	mut text_out := ''
+	mut items_out := []json2.Any{}
+
+	match op {
+		'counters_aci_and_bounds' {
+			in_a := u64(ctx.when_int(case_id, 'int_input')!)
+			in_b := u64(ctx.when_int(case_id, 'int_arg')!)
+			lim := u64(ctx.when_int(case_id, 'int_limit')!)
+			r1 := clock.new_replica_id(1)!
+			r2 := clock.new_replica_id(2)!
+			cfg := syncdata.CounterConfig{
+				max_replicas:    4
+				max_per_replica: lim
+			}
+			mut g1 := syncdata.new_gcounter(r1, cfg)!
+			mut g2 := syncdata.new_gcounter(r2, cfg)!
+			defer {
+				g1.destroy()
+				g2.destroy()
+			}
+			g1.increment(in_a)!
+			g2.increment(in_b)!
+
+			// ACI laws on GCounter
+			mut ab := g1.clone()!
+			mut ba := g2.clone()!
+			mut aa := g1.clone()!
+			defer {
+				ab.destroy()
+				ba.destroy()
+				aa.destroy()
+			}
+			ab.merge(&g2)!
+			ba.merge(&g1)!
+			aa.merge(&g1)!
+			bool_out = ab.value() == ba.value() && aa.value() == g1.value()
+
+			g1.merge(&g2)!
+			int_out = i64(g1.value())
+
+			// Limit exceeded on g1
+			if _ := g1.increment(lim) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = cat_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			bool_sec = g1.value() == u64(int_out)
+
+			// PNCounter merged value and i64 overflow
+			mut p1 := syncdata.new_pncounter(r1, syncdata.CounterConfig{
+				max_replicas:    4
+				max_per_replica: 100
+			})!
+			mut p2 := syncdata.new_pncounter(r2, syncdata.CounterConfig{
+				max_replicas:    4
+				max_per_replica: 100
+			})!
+			defer {
+				p1.destroy()
+				p2.destroy()
+			}
+			p1.increment(in_a + in_b)!
+			p2.decrement(in_b)!
+			p1.merge(&p2)!
+			int_sec = p1.value()!
+
+			pn_big_cfg := syncdata.CounterConfig{
+				max_replicas:    2
+				max_per_replica: max_u64 / 2
+			}
+			mut pb1 := syncdata.new_pncounter(r1, pn_big_cfg)!
+			mut pb2 := syncdata.new_pncounter(r2, pn_big_cfg)!
+			defer {
+				pb1.destroy()
+				pb2.destroy()
+			}
+			pb1.increment(u64(max_i64))!
+			pb2.increment(1)!
+			pb1.merge(&pb2)!
+			if _ := pb1.value() {
+			} else {
+				int_tert = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'lww_register_total_order_and_tombstone' {
+			phys := u64(ctx.when_int(case_id, 'int_input')!)
+			cfg := syncdata.LwwRegisterConfig{
+				max_value_bytes: 32
+			}
+			mut la := syncdata.new_lww_register(cfg)!
+			mut lb := syncdata.new_lww_register(cfg)!
+			mut lc := syncdata.new_lww_register(cfg)!
+			defer {
+				la.destroy()
+				lb.destroy()
+				lc.destroy()
+			}
+			v1 := str_to_bytes('alpha')
+			v2 := str_to_bytes('zeta')
+			defer {
+				unsafe {
+					v1.free()
+					v2.free()
+				}
+			}
+			t1 := drift_ts(phys, 0, 1)!
+			t2 := drift_ts(phys, 0, 2)!
+			_ = la.set(v1, t1)!
+			_ = lb.set(v2, t1)! // identical full timestamp -> higher bytes 'zeta' wins
+			_ = lc.set(v1, t2)! // higher ReplicaId t2 wins over t1
+
+			mut ab := la.clone()!
+			mut ba := lb.clone()!
+			defer {
+				ab.destroy()
+				ba.destroy()
+			}
+			ab.merge(&lb)!
+			ba.merge(&la)!
+			v_ab := ab.value_view() or { []u8{} }
+			v_ba := ba.value_view() or { []u8{} }
+			bool_out = v_ab == v2 && v_ba == v2
+
+			// Tombstone at t2 beats live at t2, and newer HLC tombstone deletes
+			t3 := drift_ts(phys + 10, 0, 1)!
+			_ = lc.delete(t2)!
+			bool_sec = lc.is_tombstone() && lc.delete(t3)! && lc.is_tombstone()
+			ab.merge(&lc)!
+			ba.merge(&lc)!
+			bool_sec = bool_sec && ab.is_tombstone()
+
+			mut aa := la.clone()!
+			defer {
+				aa.destroy()
+			}
+			aa.merge(&la)!
+			v_aa := aa.value_view() or { []u8{} }
+			v_la := la.value_view() or { []u8{} }
+			bool_tert = ab.is_tombstone() == ba.is_tombstone() && v_aa == v_la
+		}
+		'orset_add_wins_and_causal_remove' {
+			elem_s := ctx.when_str(case_id, 'text_arg')!
+			elem := str_to_bytes(elem_s)
+			defer {
+				unsafe { elem.free() }
+			}
+			r1 := clock.new_replica_id(1)!
+			r2 := clock.new_replica_id(2)!
+			cfg := syncdata.OrSetConfig{
+				max_elements:      4
+				max_tags:          8
+				max_element_bytes: 32
+				max_replicas:      4
+				max_pending_dots:  8
+				max_counter:       100
+			}
+			mut s1 := syncdata.new_orset(r1, cfg)!
+			mut s2 := syncdata.new_orset(r2, cfg)!
+			defer {
+				s1.destroy()
+				s2.destroy()
+			}
+			_ = s1.add(elem)!
+			mut stale := s1.clone()!
+			defer {
+				stale.destroy()
+			}
+			// Concurrent add on s2 while s1 removes
+			_ = s2.add(elem)!
+			_ = s1.remove(elem)!
+			s1.merge(&s2)!
+			bool_out = s1.contains(elem) // add-wins!
+
+			// Causal remove after observing all dots
+			s2.merge(&s1)!
+			_ = s1.remove(elem)!
+			s2.merge(&s1)!
+			bool_sec = !s1.contains(elem) && !s2.contains(elem)
+
+			// Stale merge does not resurrect
+			s1.merge(&stale)!
+			bool_tert = !s1.contains(elem)
+		}
+		'mv_conflict_resolve_provenance' {
+			key_s := ctx.when_str(case_id, 'text_arg')!
+			reason_s := ctx.when_str(case_id, 'text_extra')!
+			key := str_to_bytes(key_s)
+			v1 := str_to_bytes('title-a')
+			v2 := str_to_bytes('title-b')
+			v3 := str_to_bytes('title-c')
+			defer {
+				unsafe {
+					key.free()
+					v1.free()
+					v2.free()
+					v3.free()
+				}
+			}
+			r1 := clock.new_replica_id(1)!
+			r2 := clock.new_replica_id(2)!
+			r3 := clock.new_replica_id(3)!
+			cfg := syncdata.LocalReplicaConfig{
+				schema_version:      1
+				domain_tag:          'docs.v1'
+				conflict_mode:       .multi_value_explicit
+				tombstone_gc:        .gc_after_causal_stability
+				provenance_overflow: .reject_when_full
+				max_keys:            16
+				max_replicas:        8
+				max_counter:         100
+				max_pending_dots:    8
+				max_siblings:        8
+				max_key_bytes:       64
+				max_value_bytes:     128
+				max_provenance:      8
+			}
+			mut a := syncdata.new_local_replica(r1, cfg)!
+			mut b := syncdata.new_local_replica(r2, cfg)!
+			mut c := syncdata.new_local_replica(r3, cfg)!
+			defer {
+				a.destroy()
+				b.destroy()
+				c.destroy()
+			}
+			_ = a.put(key, v1, drift_ts(100, 0, 1)!)!
+			_ = b.put(key, v2, drift_ts(101, 0, 2)!)!
+			_ = a.merge(&b)!
+
+			mut dst := []u8{len: 64, cap: 64}
+			defer {
+				unsafe { dst.free() }
+			}
+			if _, _ := a.get_value_copy_into(key, mut dst) {
+			} else {
+				int_tert = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+
+			mut conf := a.conflict(key)!
+			defer {
+				conf.destroy()
+			}
+			int_out = i64(conf.branch_count())
+			mut stale_res := conf.resolve(syncdata.ResolutionChoice{
+				strategy:     .choose_branch
+				branch_index: 0
+				resolver:     r1
+				resolved_at:  drift_ts(200, 0, 1)!
+				reason:       reason_s
+			})!
+			defer {
+				stale_res.destroy()
+			}
+
+			// Third concurrent sibling arrives -> stale resolution rejected with 252018
+			_ = c.put(key, v3, drift_ts(102, 0, 3)!)!
+			_ = a.merge(&c)!
+			if _ := a.apply_resolution(&stale_res) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = cat_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+
+			// Fresh resolution on 2-branch replica b (after merging a's first 2? No, resolve on a with 3 or test provenance on fresh conflict on b!)
+			// Actually let's resolve fresh on b after merging c? No, b has 1 sibling; let's merge b with a? No, resolve fresh on a? Wait: int_secondary is 2!
+			// Let's resolve fresh on a separate 2-branch replica or capture fresh conflict on b+c!
+			mut b2 := syncdata.new_local_replica(r1, cfg)!
+			mut c2 := syncdata.new_local_replica(r2, cfg)!
+			defer {
+				b2.destroy()
+				c2.destroy()
+			}
+			_ = b2.put(key, v1, drift_ts(100, 0, 1)!)!
+			_ = c2.put(key, v2, drift_ts(101, 0, 2)!)!
+			_ = b2.merge(&c2)!
+			mut conf2 := b2.conflict(key)!
+			defer {
+				conf2.destroy()
+			}
+			mut fresh_res := conf2.resolve(syncdata.ResolutionChoice{
+				strategy:     .choose_branch
+				branch_index: 1
+				resolver:     r1
+				resolved_at:  drift_ts(210, 0, 1)!
+				reason:       reason_s
+			})!
+			defer {
+				fresh_res.destroy()
+			}
+			b2.apply_resolution(&fresh_res)!
+			n, found := b2.get_value_copy_into(key, mut dst)!
+			bool_out = !b2.has_conflict(key) && found && dst[..n] == v2
+			prov := b2.provenance_at(0)!
+			int_sec = i64(prov.superseded_count())
+			bool_sec = prov.resolver().equal(r1) && prov.domain_tag() == 'docs.v1'
+				&& prov.reason() == reason_s
+		}
+		'changeset_delta_sync_and_schema' {
+			s1 := u32(ctx.when_int(case_id, 'int_input')!)
+			s2 := u32(ctx.when_int(case_id, 'int_arg')!)
+			r1 := clock.new_replica_id(1)!
+			r2 := clock.new_replica_id(2)!
+			cfg1 := syncdata.LocalReplicaConfig{
+				schema_version:      s1
+				domain_tag:          'sync.v1'
+				conflict_mode:       .multi_value_explicit
+				tombstone_gc:        .gc_after_causal_stability
+				provenance_overflow: .reject_when_full
+				max_keys:            16
+				max_replicas:        8
+				max_counter:         100
+				max_pending_dots:    8
+				max_siblings:        8
+				max_key_bytes:       64
+				max_value_bytes:     128
+				max_provenance:      8
+			}
+			mut a := syncdata.new_local_replica(r1, cfg1)!
+			mut b_delta := syncdata.new_local_replica(r2, cfg1)!
+			mut b_full := syncdata.new_local_replica(r2, cfg1)!
+			mut b_bad_schema := syncdata.new_local_replica(r2, syncdata.LocalReplicaConfig{
+				...cfg1
+				schema_version: s2
+			})!
+			mut b_bad_mode := syncdata.new_local_replica(r2, syncdata.LocalReplicaConfig{
+				...cfg1
+				conflict_mode: .lww_hybrid_clock
+			})!
+			defer {
+				a.destroy()
+				b_delta.destroy()
+				b_full.destroy()
+				b_bad_schema.destroy()
+				b_bad_mode.destroy()
+			}
+			k1 := str_to_bytes('k1')
+			k2 := str_to_bytes('k2')
+			v1 := str_to_bytes('v1')
+			v2 := str_to_bytes('v2')
+			defer {
+				unsafe {
+					k1.free()
+					k2.free()
+					v1.free()
+					v2.free()
+				}
+			}
+			_ = a.put(k1, v1, drift_ts(100, 0, 1)!)!
+			_ = a.put(k2, v2, drift_ts(101, 0, 1)!)!
+			mut empty_vv := syncdata.new_version_vector(clock.VectorClockConfig{
+				max_replicas: 8
+				max_counter:  100
+			})!
+			defer {
+				empty_vv.destroy()
+			}
+			mut cs := a.export_changeset_since(&empty_vv)!
+			defer {
+				cs.destroy()
+			}
+			sz := cs.encoded_size()
+			mut raw := []u8{len: sz, cap: sz}
+			defer {
+				unsafe { raw.free() }
+			}
+			_ = cs.encode_into(mut raw)!
+			mut cs_dec := syncdata.decode_changeset(raw, syncdata.ChangeSetLimits{
+				max_entries:      16
+				max_key_bytes:    64
+				max_value_bytes:  128
+				max_replicas:     8
+				max_counter:      100
+				max_pending_dots: 8
+				max_total_bytes:  4096
+			})!
+			defer {
+				cs_dec.destroy()
+			}
+			rep := cs_dec.apply_to(mut b_delta)!
+			int_out = i64(rep.entries_applied)
+			_ = b_full.merge(&a)!
+			mut mt1 := b_delta.build_merkle_tree()!
+			mut mt2 := b_full.build_merkle_tree()!
+			defer {
+				mt1.destroy()
+				mt2.destroy()
+			}
+			bool_out = mt1.root()!.equal(mt2.root()!)
+
+			if _ := b_bad_mode.apply_changeset(&cs_dec) {
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			if _ := b_bad_schema.apply_changeset(&cs_dec) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = cat_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			bool_sec = b_bad_schema.key_count() == 0 && b_bad_mode.key_count() == 0
+		}
+		'tombstone_gc_causal_stability' {
+			key_s := ctx.when_str(case_id, 'text_arg')!
+			key := str_to_bytes(key_s)
+			v1 := str_to_bytes('val-1')
+			v2 := str_to_bytes('val-2')
+			defer {
+				unsafe {
+					key.free()
+					v1.free()
+					v2.free()
+				}
+			}
+			r1 := clock.new_replica_id(1)!
+			r2 := clock.new_replica_id(2)!
+			cfg := syncdata.LocalReplicaConfig{
+				schema_version:      1
+				domain_tag:          'gc.v1'
+				conflict_mode:       .multi_value_explicit
+				tombstone_gc:        .gc_after_causal_stability
+				provenance_overflow: .reject_when_full
+				max_keys:            16
+				max_replicas:        8
+				max_counter:         100
+				max_pending_dots:    8
+				max_siblings:        8
+				max_key_bytes:       64
+				max_value_bytes:     128
+				max_provenance:      8
+			}
+			mut a := syncdata.new_local_replica(r1, cfg)!
+			mut stale := syncdata.new_local_replica(r1, cfg)!
+			mut b := syncdata.new_local_replica(r2, cfg)!
+			mut never_r := syncdata.new_local_replica(r1, syncdata.LocalReplicaConfig{
+				...cfg
+				tombstone_gc: .never_gc
+			})!
+			defer {
+				a.destroy()
+				stale.destroy()
+				b.destroy()
+				never_r.destroy()
+			}
+			_ = a.put(key, v1, drift_ts(100, 0, 1)!)!
+			_ = stale.merge(&a)!
+			mut empty_vv := syncdata.new_version_vector(clock.VectorClockConfig{
+				max_replicas: 8
+				max_counter:  100
+			})!
+			defer {
+				empty_vv.destroy()
+			}
+			mut stale_cs := stale.export_changeset_since(&empty_vv)!
+			defer {
+				stale_cs.destroy()
+			}
+			stale_sz := stale_cs.encoded_size()
+			mut stale_raw := []u8{len: stale_sz, cap: stale_sz}
+			defer {
+				unsafe { stale_raw.free() }
+			}
+			_ = stale_cs.encode_into(mut stale_raw)!
+			mut stale_cs_dec := syncdata.decode_changeset(stale_raw, syncdata.ChangeSetLimits{
+				max_entries:      16
+				max_key_bytes:    64
+				max_value_bytes:  128
+				max_replicas:     8
+				max_counter:      100
+				max_pending_dots: 8
+				max_total_bytes:  4096
+			})!
+			defer {
+				stale_cs_dec.destroy()
+			}
+
+			_ = a.delete(key, drift_ts(200, 0, 1)!)!
+			_ = never_r.put(key, v1, drift_ts(100, 0, 1)!)!
+			_ = never_r.delete(key, drift_ts(200, 0, 1)!)!
+			if _ := never_r.gc_tombstones(never_r.version_vector()) {
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+
+			// Unsafe premature horizon
+			mut bad_h := syncdata.new_version_vector(clock.VectorClockConfig{
+				max_replicas: 8
+				max_counter:  100
+			})!
+			defer {
+				bad_h.destroy()
+			}
+			bad_h.observe(clock.new_dot(r1, 99)!)!
+			if _ := a.gc_tombstones(&bad_h) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = cat_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+
+			// Valid horizon reclaims 1 tombstone
+			gc_rep := a.gc_tombstones(a.version_vector())!
+			int_out = i64(gc_rep.tombstones_reclaimed)
+
+			// Stale merge & stale ChangeSet do not resurrect; new concurrent dot survives
+			_ = a.merge(&stale)!
+			_ = a.apply_changeset(&stale_cs_dec)!
+			mut dst := []u8{len: 64, cap: 64}
+			defer {
+				unsafe { dst.free() }
+			}
+			_, found_stale := a.get_value_copy_into(key, mut dst)!
+			_ = b.put(key, v2, drift_ts(250, 0, 2)!)!
+			_ = a.merge(&b)!
+			n, found_new := a.get_value_copy_into(key, mut dst)!
+			bool_out = !found_stale && found_new && dst[..n] == v2
+		}
+		'generic_replica_and_merkle_bridge' {
+			in_a := ctx.when_int(case_id, 'int_input')!
+			in_b := ctx.when_int(case_id, 'int_arg')!
+			r1 := clock.new_replica_id(1)!
+			r2 := clock.new_replica_id(2)!
+			vv_cfg := clock.VectorClockConfig{
+				max_replicas: 4
+				max_counter:  100
+			}
+			mut ga := syncdata.new_replica[i64](r1, 1, 0, vv_cfg, max_i64_join, unsafe { nil })!
+			mut gb := syncdata.new_replica[i64](r2, 1, in_b, vv_cfg, max_i64_join, unsafe { nil })!
+			defer {
+				ga.destroy()
+				gb.destroy()
+			}
+			_ = ga.update(in_a)!
+			ga.merge(&gb)!
+			int_out = ga.state()
+
+			cfg := syncdata.LocalReplicaConfig{
+				schema_version:      1
+				domain_tag:          'bridge.v1'
+				conflict_mode:       .multi_value_explicit
+				tombstone_gc:        .gc_after_causal_stability
+				provenance_overflow: .reject_when_full
+				max_keys:            16
+				max_replicas:        8
+				max_counter:         100
+				max_pending_dots:    8
+				max_siblings:        8
+				max_key_bytes:       64
+				max_value_bytes:     128
+				max_provenance:      8
+			}
+			mut la := syncdata.new_local_replica(r1, cfg)!
+			mut lb := syncdata.new_local_replica(r2, cfg)!
+			defer {
+				la.destroy()
+				lb.destroy()
+			}
+			k := str_to_bytes('k')
+			v := str_to_bytes('v')
+			defer {
+				unsafe {
+					k.free()
+					v.free()
+				}
+			}
+			_ = la.put(k, v, drift_ts(10, 0, 1)!)!
+			_ = lb.merge(&la)!
+			mut m1 := la.build_merkle_tree()!
+			mut m2 := lb.build_merkle_tree()!
+			defer {
+				m1.destroy()
+				m2.destroy()
+			}
+			bool_out = m1.root()!.equal(m2.root()!)
+			bool_sec = la.guarantees_global_invariants() == false
+		}
+		'invalid_resolution_and_no_conflict' {
+			key_s := ctx.when_str(case_id, 'text_arg')!
+			key := str_to_bytes(key_s)
+			v1 := str_to_bytes('v1')
+			v2 := str_to_bytes('v2')
+			defer {
+				unsafe {
+					key.free()
+					v1.free()
+					v2.free()
+				}
+			}
+			r1 := clock.new_replica_id(1)!
+			r2 := clock.new_replica_id(2)!
+			cfg := syncdata.LocalReplicaConfig{
+				schema_version:      1
+				domain_tag:          'res.v1'
+				conflict_mode:       .multi_value_explicit
+				tombstone_gc:        .gc_after_causal_stability
+				provenance_overflow: .reject_when_full
+				max_keys:            16
+				max_replicas:        8
+				max_counter:         100
+				max_pending_dots:    8
+				max_siblings:        8
+				max_key_bytes:       64
+				max_value_bytes:     128
+				max_provenance:      8
+			}
+			mut a := syncdata.new_local_replica(r1, cfg)!
+			mut b := syncdata.new_local_replica(r2, cfg)!
+			defer {
+				a.destroy()
+				b.destroy()
+			}
+			_ = a.put(key, v1, drift_ts(10, 0, 1)!)!
+			if mut c_none := a.conflict(key) {
+				c_none.destroy()
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = cat_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+
+			_ = b.put(key, v2, drift_ts(11, 0, 2)!)!
+			_ = a.merge(&b)!
+			mut conf := a.conflict(key)!
+			defer {
+				conf.destroy()
+			}
+			if mut bad := conf.resolve(syncdata.ResolutionChoice{
+				strategy:     .choose_branch
+				branch_index: 99
+				resolver:     r1
+				resolved_at:  drift_ts(20, 0, 1)!
+				reason:       'bad index'
+			}) {
+				bad.destroy()
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			bool_out = a.has_conflict(key) && a.provenance_count() == 0
+		}
+		'crdt_zero_and_unset' {
+			max_k := int(ctx.when_int(case_id, 'int_limit')!)
+			r1 := clock.new_replica_id(1)!
+			if mut bad_r := syncdata.new_local_replica(r1, syncdata.LocalReplicaConfig{
+				schema_version:      1
+				domain_tag:          'z.v1'
+				conflict_mode:       .unset
+				tombstone_gc:        .never_gc
+				provenance_overflow: .reject_when_full
+				max_keys:            max_k
+				max_replicas:        4
+				max_counter:         100
+				max_pending_dots:    4
+				max_siblings:        4
+				max_key_bytes:       32
+				max_value_bytes:     64
+				max_provenance:      4
+			}) {
+				bad_r.destroy()
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+
+			mut zlr := syncdata.LocalReplica{}
+			k1 := str_to_bytes('k1')
+			k2 := str_to_bytes('k2')
+			v1 := str_to_bytes('v1')
+			defer {
+				unsafe {
+					k1.free()
+					k2.free()
+					v1.free()
+				}
+			}
+			if _ := zlr.put(k1, v1, drift_ts(10, 0, 1)!) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = cat_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+
+			mut cap_r := syncdata.new_local_replica(r1, syncdata.LocalReplicaConfig{
+				schema_version:      1
+				domain_tag:          'cap.v1'
+				conflict_mode:       .multi_value_explicit
+				tombstone_gc:        .never_gc
+				provenance_overflow: .reject_when_full
+				max_keys:            max_k
+				max_replicas:        4
+				max_counter:         100
+				max_pending_dots:    4
+				max_siblings:        4
+				max_key_bytes:       32
+				max_value_bytes:     64
+				max_provenance:      4
+			})!
+			defer {
+				cap_r.destroy()
+			}
+			_ = cap_r.put(k1, v1, drift_ts(10, 0, 1)!)!
+			if _ := cap_r.put(k2, v1, drift_ts(11, 0, 1)!) {
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		else {
+			return error('unsupported operation: ${op}')
+		}
+	}
+
+	mut obs_map := map[string]json2.Any{}
+	obs_map['ok'] = json2.Any(ok)
+	obs_map['error_code'] = json2.Any(err_code)
+	obs_map['category'] = json2.Any(category)
+	obs_map['category_secondary'] = json2.Any(cat_sec)
+	obs_map['int_output'] = json2.Any(int_out)
+	obs_map['int_secondary'] = json2.Any(int_sec)
+	obs_map['int_tertiary'] = json2.Any(int_tert)
+	obs_map['bool_output'] = json2.Any(bool_out)
+	obs_map['bool_secondary'] = json2.Any(bool_sec)
+	obs_map['bool_tertiary'] = json2.Any(bool_tert)
+	obs_map['text_output'] = json2.Any(text_out)
+	obs_map['items'] = json2.Any(items_out)
+	obs := json2.Any(obs_map).json_str()
+	defer {
+		unsafe {
+			if items_out.cap > 0 {
+				items_out.free()
+			}
+			obs.free()
+			if err_code != '' {
+				err_code.free()
+			}
+		}
+	}
+	ctx.check_projection(case_id, obs)!
+	if !ctx.in_mutation {
+		payload := json2.decode[json2.Any](obs)!
+		ctx.record_observation_with_writes(case_id, payload, []string{})
+	}
+}
+
+fn test_syncdata_crdt_contract() ! {
+	cases := [
+		'crdt-counters-aci-and-bounds',
+		'crdt-lww-register-total-order-and-tombstone',
+		'crdt-orset-add-wins-and-causal-remove',
+		'crdt-mv-conflict-resolve-provenance',
+		'crdt-changeset-delta-sync-and-schema',
+		'crdt-tombstone-gc-causal-stability',
+		'crdt-generic-replica-and-merkle-bridge',
+		'crdt-invalid-resolution-and-no-conflict',
+		'crdt-zero-and-unset-rejected',
+	]
+	outcome := drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'syncdata-crdt'
+		test:     'tools.drift.tests.syncdata_crdt_drift_test#test_syncdata_crdt_contract'
+		cases:    cases
+	}, fn (mut ctx drift_v.DriftContext) ! {
+		for cid in ctx.cases {
+			run_syncdata_crdt_case(mut ctx, cid)!
+		}
+	})!
+	assert outcome == 'passed'
+}

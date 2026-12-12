@@ -131,7 +131,7 @@ fn run() ! {
 	}
 	_ = sim.propose_membership_change(next_voters)!
 	_ = sim.run_scenario(&ctx, replica.ClusterRunOptions{
-		max_ticks:       40
+		max_ticks:       80
 		liveness_policy: .require_leader
 	})!
 	println('syncdata example ok')
@@ -139,8 +139,10 @@ fn run() ! {
 
 fn main() {
 	run() or {
+		msg := err.msg()
+		eprintln('syncdata example failed: ${msg}')
+		unsafe { msg.free() }
 		errors.destroy_error(err)
-		eprintln('syncdata example failed')
 		exit(1)
 	}
 }

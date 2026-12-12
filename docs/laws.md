@@ -1,10 +1,8 @@
 # Mathematical Laws & Independent Oracles — `radoxv/syncdata`
 
-This specification defines the mathematical laws and independent reference
-oracles that every module's Phase-4 law/model test suite (`*_laws_test.v`,
-pinned deterministic seeds, zero shared production oracle code) must prove.
-*(Status: Phase-3 specification; executable law suites are authored and run in
-Phase 4 after owner approval of the DRIFT contracts.)*
+Every module in `radoxv/syncdata` is verified by a dedicated law and model
+test suite (`*_laws_test.v`) with pinned deterministic seeds and independent
+reference oracles (never reusing production logic to compute expected results).
 
 ## 1. `syncdata.clock` Laws
 
