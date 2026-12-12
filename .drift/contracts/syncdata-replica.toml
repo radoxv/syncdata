@@ -1,0 +1,138 @@
+drift = "0.3"
+id = "syncdata-replica"
+intent = "Verify Raft ReplicatedLog term/index invariants, committed truncation protection and journal recovery, Raft §6 joint-consensus Membership quorum overlap, SHA-256 ReplicaSnapshot compaction and tamper rejection, Raft §5.4.2 current-term commitment (Figure 8), partition/heal safety in deterministic ClusterSim, live joint reconfiguration, and linearizable ReadIndex vs explicit stale local reads in syncdata.replica."
+
+[use]
+profile = "syncdata-api@1"
+
+[scope]
+surface = "syncdata.replica"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["replica/membership.v", "replica/log.v", "replica/raft.v", "replica/sim.v"]
+
+[cases.replica-log-term-index-and-truncation-guard]
+at = ["unit"]
+writes = []
+when.operation = "log_term_index_and_truncation_guard"
+when.int_input = 3
+then.ok = false
+then.error_code = "253008"
+then.category = "conflict"
+then.int_output = 3
+then.int_secondary = 253006
+then.int_tertiary = 253007
+then.bool_output = true
+
+[cases.replica-membership-joint-quorum-overlap]
+at = ["unit"]
+writes = []
+when.operation = "membership_joint_quorum_overlap"
+then.ok = false
+then.error_code = "253009"
+then.category = "conflict"
+then.int_output = 4
+then.int_secondary = 253010
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.replica-snapshot-compaction-and-digest-tamper]
+at = ["unit"]
+writes = []
+when.operation = "snapshot_compaction_and_digest_tamper"
+when.int_input = 4
+then.ok = false
+then.error_code = "253012"
+then.category = "corrupt"
+then.int_output = 4
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.replica-rpc-wire-roundtrip-and-tamper]
+at = ["unit"]
+writes = []
+when.operation = "rpc_wire_roundtrip_and_tamper"
+then.ok = false
+then.error_code = "253018"
+then.category = "corrupt"
+then.int_output = 6
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.replica-raft-election-and-replication]
+at = ["unit"]
+writes = []
+when.operation = "raft_election_and_replication"
+when.int_input = 42
+when.int_arg = 3
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 3
+then.bool_output = true
+
+[cases.replica-raft-partition-heal-safety]
+at = ["unit"]
+writes = []
+when.operation = "raft_partition_heal_safety"
+when.int_input = 77
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.replica-raft-figure8-current-term-commit]
+at = ["unit"]
+writes = []
+when.operation = "raft_figure8_current_term_commit"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.bool_tertiary = true
+
+[cases.replica-raft-joint-reconfiguration-live]
+at = ["unit"]
+writes = []
+when.operation = "raft_joint_reconfiguration_live"
+when.int_input = 99
+then.ok = true
+then.error_code = ""
+then.category = "simple"
+then.int_output = 3
+then.items = [2, 3, 4]
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.replica-raft-read-index-vs-stale-and-cancel]
+at = ["unit"]
+writes = []
+when.operation = "raft_read_index_vs_stale_and_cancel"
+when.int_input = 101
+then.ok = false
+then.error_code = "253015"
+then.category = "unavailable"
+then.int_output = 253020
+then.bool_output = true
+then.bool_secondary = true
+then.bool_tertiary = true
+
+[cases.replica-zero-and-unset-rejected]
+at = ["unit"]
+writes = []
+when.operation = "replica_zero_and_unset"
+then.ok = false
+then.error_code = "253002"
+then.category = "invalid_input"
+then.int_output = 253001
+then.int_secondary = 253004
+
+[approval]
+behavior_ref = "dr2b:4d781906bd85"
+assurance_ref = "dr2a:4d2672f7e341"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T18:02:58Z

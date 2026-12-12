@@ -1,0 +1,134 @@
+drift = "0.3"
+id = "syncdata-crdt"
+intent = "Verify associative, commutative, idempotent CRDT semilattices (GCounter, PNCounter, LwwRegister, add-wins OrSet, MvRegister, generic Replica[T], LocalReplica), schema-checked delta ChangeSet sync, explicit Conflict resolution preserving ConflictProvenance, causal-stability tombstone GC, Merkle anti-entropy projection, and honest non-global-invariant guarantees in syncdata."
+
+[use]
+profile = "syncdata-api@1"
+
+[scope]
+surface = "syncdata"
+writes = []
+reads = []
+indirect = ["clock/clock.v", "clock/hlc.v", "clock/dvv.v", "merkle/merkle.v"]
+
+[bind]
+code = ["syncdata.v", "crdt.v", "changeset.v", "conflict.v"]
+
+[cases.crdt-counters-aci-and-bounds]
+at = ["unit"]
+writes = []
+when.operation = "counters_aci_and_bounds"
+when.int_input = 7
+when.int_arg = 5
+when.int_limit = 10
+then.ok = false
+then.error_code = "252005"
+then.category = "limit_exceeded"
+then.int_output = 12
+then.int_secondary = 7
+then.int_tertiary = 252006
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.crdt-lww-register-total-order-and-tombstone]
+at = ["unit"]
+writes = []
+when.operation = "lww_register_total_order_and_tombstone"
+when.int_input = 1000
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.bool_tertiary = true
+
+[cases.crdt-orset-add-wins-and-causal-remove]
+at = ["unit"]
+writes = []
+when.operation = "orset_add_wins_and_causal_remove"
+when.text_arg = "item-1"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.bool_tertiary = true
+
+[cases.crdt-mv-conflict-resolve-provenance]
+at = ["unit"]
+writes = []
+when.operation = "mv_conflict_resolve_provenance"
+when.text_arg = "doc-title"
+when.text_extra = "editor preference"
+then.ok = false
+then.error_code = "252018"
+then.category = "conflict"
+then.int_output = 2
+then.int_secondary = 2
+then.int_tertiary = 252016
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.crdt-changeset-delta-sync-and-schema]
+at = ["unit"]
+writes = []
+when.operation = "changeset_delta_sync_and_schema"
+when.int_input = 1
+when.int_arg = 2
+then.ok = false
+then.error_code = "252004"
+then.category = "conflict"
+then.int_output = 2
+then.int_secondary = 252017
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.crdt-tombstone-gc-causal-stability]
+at = ["unit"]
+writes = []
+when.operation = "tombstone_gc_causal_stability"
+when.text_arg = "deleted-key"
+then.ok = false
+then.error_code = "252011"
+then.category = "conflict"
+then.int_output = 1
+then.int_secondary = 252010
+then.bool_output = true
+
+[cases.crdt-generic-replica-and-merkle-bridge]
+at = ["unit"]
+writes = []
+when.operation = "generic_replica_and_merkle_bridge"
+when.int_input = 19
+when.int_arg = 42
+then.ok = true
+then.error_code = ""
+then.int_output = 42
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.crdt-invalid-resolution-and-no-conflict]
+at = ["unit"]
+writes = []
+when.operation = "invalid_resolution_and_no_conflict"
+when.text_arg = "single-key"
+then.ok = false
+then.error_code = "252008"
+then.category = "conflict"
+then.int_output = 252009
+then.bool_output = true
+
+[cases.crdt-zero-and-unset-rejected]
+at = ["unit"]
+writes = []
+when.operation = "crdt_zero_and_unset"
+when.int_limit = 1
+then.ok = false
+then.error_code = "252002"
+then.category = "invalid_input"
+then.int_output = 252001
+then.int_secondary = 252005
+
+[approval]
+behavior_ref = "dr2b:0a77994972a4"
+assurance_ref = "dr2a:9bbe49517228"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T18:02:58Z

@@ -1,0 +1,129 @@
+drift = "0.3"
+id = "syncdata-merkle"
+intent = "Verify canonical insertion-order-independent SHA-256 MerkleTree root digests, schema and domain separation, subtree-pruning diff refinement, standalone inclusion proof verification and tamper rejection, incremental ChangeJournal delta sync, explicit expired cursor rejection after compaction, and fail-closed bounds in syncdata.merkle."
+
+[use]
+profile = "syncdata-api@1"
+
+[scope]
+surface = "syncdata.merkle"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["merkle/merkle.v", "merkle/journal.v"]
+
+[cases.merkle-order-independent-root]
+at = ["unit"]
+writes = []
+when.operation = "merkle_order_independent_root"
+when.int_input = 12
+then.ok = true
+then.error_code = ""
+then.int_output = 12
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.merkle-domain-and-schema-separation]
+at = ["unit"]
+writes = []
+when.operation = "merkle_domain_schema_separation"
+when.text_arg = "domain.a"
+when.text_extra = "domain.b"
+then.ok = false
+then.error_code = "251005"
+then.category = "conflict"
+then.int_output = 251006
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.merkle-subtree-diff-pruning]
+at = ["unit"]
+writes = []
+when.operation = "merkle_subtree_diff_pruning"
+when.int_input = 64
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 1
+then.int_tertiary = 1
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.merkle-proof-verify-and-roundtrip]
+at = ["unit"]
+writes = []
+when.operation = "merkle_proof_verify_and_roundtrip"
+when.text_arg = "key-target"
+when.text_extra = "key-missing"
+then.ok = false
+then.error_code = "251007"
+then.category = "not_found"
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.merkle-proof-tamper-rejected]
+at = ["unit"]
+writes = []
+when.operation = "merkle_proof_tamper_rejected"
+when.text_arg = "alpha"
+then.ok = false
+then.error_code = "251008"
+then.category = "conflict"
+then.int_output = 251008
+then.int_secondary = 251006
+then.int_tertiary = 251005
+
+[cases.merkle-journal-incremental-delta-sync]
+at = ["unit"]
+writes = []
+when.operation = "journal_incremental_delta_sync"
+when.int_input = 4
+when.int_limit = 2
+then.ok = true
+then.error_code = ""
+then.int_output = 4
+then.int_secondary = 4
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.merkle-journal-compaction-expired-cursor]
+at = ["unit"]
+writes = []
+when.operation = "journal_compaction_expired_cursor"
+when.int_input = 5
+when.int_arg = 3
+then.ok = false
+then.error_code = "251009"
+then.category = "conflict"
+then.int_output = 2
+then.bool_output = true
+
+[cases.merkle-journal-cursor-validation-and-cancel]
+at = ["unit"]
+writes = []
+when.operation = "journal_cursor_validation_and_cancel"
+then.ok = false
+then.error_code = "251014"
+then.category = "canceled"
+then.int_output = 251010
+then.int_secondary = 251005
+
+[cases.merkle-zero-and-unset-rejected]
+at = ["unit"]
+writes = []
+when.operation = "merkle_zero_and_unset"
+when.int_limit = 2
+then.ok = false
+then.error_code = "251002"
+then.category = "invalid_input"
+then.int_output = 251001
+then.int_secondary = 251004
+then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:6e4d1c5112e9"
+assurance_ref = "dr2a:a8946e0b8db6"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T18:02:58Z
