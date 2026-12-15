@@ -150,8 +150,8 @@ with `make lsan`).
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (4 contracts / 37
-cases, all owner-approved).
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (4 contracts / 41
+cases).
 
 ```sh
 V_C_ERROR_BUG_REPORT_DISABLED=1 make check   # full local verification gate (includes lsan + tsan)

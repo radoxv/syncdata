@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "syncdata-merkle"
-intent = "Verify canonical insertion-order-independent SHA-256 MerkleTree root digests, schema and domain separation, subtree-pruning diff refinement, standalone inclusion proof verification and tamper rejection, incremental ChangeJournal delta sync, explicit expired cursor rejection after compaction, and fail-closed bounds in syncdata.merkle."
+intent = "Verify canonical insertion-order-independent SHA-256 MerkleTree root digests, incremental dirty-ancestor batch updates with strict error atomicity, schema and domain separation, subtree-pruning diff and serializable subtree wire sync, standalone inclusion proof verification and tamper rejection, incremental ChangeJournal delta sync, explicit expired cursor rejection after compaction, and fail-closed bounds in syncdata.merkle."
 
 [use]
 profile = "syncdata-api@1"
@@ -12,7 +12,7 @@ reads = []
 indirect = "none"
 
 [bind]
-code = ["merkle/merkle.v", "merkle/journal.v"]
+code = ["merkle/merkle.v", "merkle/batch.v", "merkle/subtree.v", "merkle/journal.v"]
 
 [cases.merkle-order-independent-root]
 at = ["unit"]
@@ -121,6 +121,36 @@ then.category = "invalid_input"
 then.int_output = 251001
 then.int_secondary = 251004
 then.bool_output = true
+
+[cases.merkle-batch-dirty-ancestors-and-atomicity]
+at = ["unit"]
+writes = []
+when.operation = "merkle_batch_dirty_ancestors_and_atomicity"
+when.int_input = 32
+when.int_limit = 5
+then.ok = false
+then.error_code = "251004"
+then.category = "limit_exceeded"
+then.int_output = 251003
+then.bool_output = true
+then.bool_secondary = true
+then.bool_tertiary = true
+
+[cases.merkle-subtree-wire-sync-and-tamper]
+at = ["unit"]
+writes = []
+when.operation = "merkle_subtree_wire_sync_and_tamper"
+when.int_input = 64
+when.int_limit = 2
+then.ok = false
+then.error_code = "251011"
+then.category = "corrupt"
+then.int_output = 1
+then.int_secondary = 1
+then.int_tertiary = 1
+then.bool_output = true
+then.bool_secondary = true
+then.bool_tertiary = true
 
 [approval]
 behavior_ref = "dr2b:6e4d1c5112e9"

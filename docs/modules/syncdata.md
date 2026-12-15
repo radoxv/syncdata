@@ -12,7 +12,7 @@ explicit schema-versioned delta `ChangeSet`s, conflict preservation and
 provenance-retaining resolution, causal-stability tombstone garbage collection,
 and Merkle anti-entropy projection:
 
-- `version` (`pub const version = '0.1.0'`), `new_version_vector` helper over
+- `version` (`pub const version = '0.2.0'`), `new_version_vector` helper over
   `syncdata.clock.VectorClock`.
 - **Concrete Semilattice CRDTs** (associative, commutative, idempotent, all with
   canonical binary `encode_into` / `decode_*` and idempotent `destroy()`):
@@ -59,11 +59,38 @@ and Merkle anti-entropy projection:
     `conflict`, `apply_resolution` (enforcing schema, domain, and exact
     sibling-dot freshness via `err_stale_conflict`), `merge`,
     `export_changeset_since`, `apply_changeset` (and `ChangeSet.apply_to`),
-    `gc_tombstones(stable_horizon)`, `build_merkle_tree`, `provenance_count`,
+    `gc_tombstones(stable_horizon)`, `gc_tombstones_for_epoch(stable_horizon, expected_epoch)`,
+    `has_gc_horizon`, `gc_horizon`, `generation`, `membership_epoch`,
+    `advance_membership_epoch`, `pin_snapshot`, `snapshot_decode_limits`,
+    `merge_staged_snapshot`, `build_merkle_tree`, `provenance_count`,
     `provenance_at`, `guarantees_global_invariants() bool` (always `false`).
+  - **Immutable Snapshot Pin & Paginated Full-State Sync:**
+    - `PinnedSnapshot` — immutable owned source snapshot pinning `entries`,
+      `vv`, `dvv`, `gc_horizon`, `has_gc`, `conflict_mode`, `generation`,
+      `membership_epoch`, and a snapshot-wide SHA-256 `snapshot_digest`
+      (plus `min_page_bytes()`); concurrent mutations or tombstone GC on the
+      source replica never affect a pinned snapshot.
+    - `PageLimits{ max_records, max_bytes }`, `SnapshotPage`,
+      `SnapshotPageView`, `decode_snapshot_page` — deterministic canonical
+      paginated wire export (`SSP1`) where `max_bytes` bounds total encoded
+      wire frame size (`>= 256` bytes) with SHA-256 integrity verification over
+      header, `snapshot_digest`, domain, and body (integrity only, not peer
+      authentication).
+    - `SnapshotStaging` (`new_snapshot_staging`, `stage_page`) +
+      `LocalReplica.merge_staged_snapshot(&staging, expected_local_generation)` —
+      accumulates all pages of one pinned remote `snapshot_digest` (verifying
+      total wire bounds, SHA-256 page and snapshot-wide commitments, VV/DVV/GC
+      clock invariants, canonical LWW consistency, strict sequential cursors,
+      canonical key ordering, and non-equivocating dots) before applying **one
+      single atomic causal merge** verified against `expected_local_generation`
+      and `membership_epoch` (existing `merge()` and `gc_tombstones()` remain
+      epoch-unversioned for v0.1.0 compatibility).
   - `SharedReplica` mirrors the full `LocalReplica` read/write/conflict/merge/
-    delta/GC/Merkle surface under a heap-pinned `sync.Mutex` (`version_vector_clone`,
-    `provenance_clone_at`, etc.).
+    delta/GC/snapshot/Merkle surface under a heap-pinned `sync.Mutex`
+    (`version_vector_clone`, `has_gc_horizon`, `gc_horizon_clone`,
+    `generation`, `membership_epoch`, `advance_membership_epoch`,
+    `gc_tombstones_for_epoch`, `snapshot_decode_limits`, `pin_snapshot`,
+    `merge_staged_snapshot`, `provenance_clone_at`, etc.).
   - `ChangeSet` — canonical binary-serializable delta (`encode_into`,
     `decode_changeset` with explicit `ChangeSetLimits.max_counter` and
     `max_total_bytes`) strictly enforcing `schema_version`, `domain_tag`, and
@@ -89,8 +116,13 @@ and Merkle anti-entropy projection:
 | `err_replica_mismatch` | `252014` | `.conflict` | Operation mismatched against target replica identity |
 | `err_domain_mismatch` | `252015` | `.conflict` | Domain mismatch across replicas, changesets, or resolutions |
 | `err_conflict_unresolved` | `252016` | `.conflict` | `get_value_copy_into` called on a key with >= 2 unresolved siblings |
-| `err_conflict_mode_mismatch` | `252017` | `.conflict` | `ConflictMode` mismatch in `merge` or `apply_changeset` |
+| `err_conflict_mode_mismatch` | `252017` | `.conflict` | `ConflictMode` mismatch in `merge`, `apply_changeset`, or staged snapshot |
 | `err_stale_conflict` | `252018` | `.conflict` | `apply_resolution` rejected because live sibling dot set changed |
+| `err_generation_mismatch` | `252019` | `.conflict` | Source page generation mismatch or local generation drifted before `merge_staged_snapshot` |
+| `err_membership_epoch_mismatch` | `252020` | `.conflict` | Membership epoch mismatch on `gc_tombstones_for_epoch`, `stage_page`, or `merge_staged_snapshot` |
+| `err_page_order` | `252021` | `.conflict` | Out-of-order, duplicate, gap, or post-completion snapshot page cursor |
+| `err_snapshot_incomplete` | `252022` | `.conflict` | `merge_staged_snapshot` called before all remote pages (`is_last`) were staged |
+| `err_digest_mismatch` | `252023` | `.corrupt` | Snapshot page SHA-256 digest verification failed |
 
 ## Boundaries & Guarantees
 

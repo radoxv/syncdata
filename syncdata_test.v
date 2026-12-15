@@ -912,3 +912,1017 @@ fn test_decode_changeset_and_orset_reject_equivocating_dots() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn make_snap_key(prefix u8, idx int) []u8 {
+	mut b := []u8{len: 5, cap: 5}
+	b[0] = prefix
+	b[1] = `-`
+	b[2] = u8(`0` + ((idx / 100) % 10))
+	b[3] = u8(`0` + ((idx / 10) % 10))
+	b[4] = u8(`0` + (idx % 10))
+	return b
+}
+
+fn make_snap_val(tag u8, idx int) []u8 {
+	mut b := []u8{len: 6, cap: 6}
+	b[0] = tag
+	b[1] = `-`
+	b[2] = `v`
+	b[3] = u8(`0` + ((idx / 100) % 10))
+	b[4] = u8(`0` + ((idx / 10) % 10))
+	b[5] = u8(`0` + (idx % 10))
+	return b
+}
+
+fn test_local_replica_generation_gc_horizon_and_membership_epoch() ! {
+	r1 := clock.new_replica_id(1)!
+	r2 := clock.new_replica_id(2)!
+	cfg := default_lr_cfg()
+	mut rep := new_local_replica(r1, cfg)!
+	defer {
+		rep.destroy()
+	}
+	assert rep.generation() == 1
+	assert rep.membership_epoch() == 1
+	assert !rep.has_gc_horizon()
+	assert rep.gc_horizon().len() == 0
+
+	k1 := make_snap_key(`k`, 1)
+	v1 := make_snap_val(`a`, 1)
+	defer {
+		unsafe {
+			k1.free()
+			v1.free()
+		}
+	}
+	_ = rep.put(k1, v1, make_ts(100, 0, 1)!)!
+	assert rep.generation() == 2
+
+	// Rejected put (empty key) MUST NOT increment generation.
+	if _ := rep.put([]u8{}, v1, make_ts(101, 0, 1)!) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	assert rep.generation() == 2
+
+	_ = rep.delete(k1, make_ts(102, 0, 1)!)!
+	assert rep.generation() == 3
+
+	// Advance membership epoch strictly monotonically; stale epoch fails closed on GC.
+	if _ := rep.advance_membership_epoch(1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	assert rep.generation() == 3
+
+	mut stab := rep.version_vector().clone()!
+	defer {
+		stab.destroy()
+	}
+	rep.advance_membership_epoch(2)!
+	assert rep.membership_epoch() == 2
+	assert rep.generation() == 4
+
+	if _ := rep.gc_tombstones_for_epoch(&stab, 1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_membership_epoch_mismatch
+		errors.destroy_error(err)
+	}
+	assert rep.generation() == 4
+	assert !rep.has_gc_horizon()
+	assert rep.key_count() == 1
+
+	gc_rep := rep.gc_tombstones_for_epoch(&stab, 2)!
+	assert gc_rep.tombstones_reclaimed == 1
+	assert rep.generation() == 5
+	assert rep.has_gc_horizon()
+	assert rep.gc_horizon().get(r1) == 2
+	assert rep.gc_horizon().get(r2) == 0
+}
+
+fn test_paginated_snapshot_c1_regression_and_concurrent_gc_oracle() ! {
+	r_a := clock.new_replica_id(1)!
+	r_b := clock.new_replica_id(2)!
+	r_c := clock.new_replica_id(3)!
+	cfg := LocalReplicaConfig{
+		schema_version:      1
+		domain_tag:          'rm13.c1.v1'
+		conflict_mode:       .multi_value_explicit
+		tombstone_gc:        .gc_after_causal_stability
+		provenance_overflow: .reject_when_full
+		max_keys:            64
+		max_replicas:        8
+		max_counter:         10_000
+		max_pending_dots:    64
+		max_siblings:        8
+		max_key_bytes:       64
+		max_value_bytes:     256
+		max_provenance:      16
+	}
+	mut rep_a := new_local_replica(r_a, cfg)!
+	mut rep_b := new_local_replica(r_b, cfg)!
+	mut rep_c := new_local_replica(r_c, cfg)!
+	mut rep_a_at_pin := new_local_replica(r_a, cfg)!
+	mut rep_c_oracle := new_local_replica(r_c, cfg)!
+	defer {
+		rep_a.destroy()
+		rep_b.destroy()
+		rep_c.destroy()
+		rep_a_at_pin.destroy()
+		rep_c_oracle.destroy()
+	}
+
+	// Step 1: A writes k00..k11; B and C both sync so C already owns dots covered by A's DVV (C1 trigger!).
+	for i in 0 .. 12 {
+		k := make_snap_key(`k`, i)
+		v := make_snap_val(`i`, i)
+		_ = rep_a.put(k, v, make_ts(u64(100 + i), 0, 1)!)!
+		unsafe {
+			k.free()
+			v.free()
+		}
+	}
+	_ = rep_b.merge(&rep_a)!
+	_ = rep_c.merge(&rep_a)!
+	_ = rep_c_oracle.merge(&rep_a)!
+
+	// Step 2: C goes offline; A deletes k02 & k07, updates k05, inserts k12..k17, syncs with B, and GCs tombstones.
+	k02 := make_snap_key(`k`, 2)
+	k05 := make_snap_key(`k`, 5)
+	k07 := make_snap_key(`k`, 7)
+	v05_a := make_snap_val(`a`, 5)
+	v05_c := make_snap_val(`c`, 5)
+	k_local_c := make_snap_key(`c`, 1)
+	v_local_c := make_snap_val(`c`, 1)
+	k_conc_c := make_snap_key(`c`, 2)
+	v_conc_c := make_snap_val(`c`, 2)
+	k_after_pin := make_snap_key(`z`, 9)
+	v_after_pin := make_snap_val(`z`, 9)
+	k00 := make_snap_key(`k`, 0)
+	defer {
+		unsafe {
+			k02.free()
+			k05.free()
+			k07.free()
+			v05_a.free()
+			v05_c.free()
+			k_local_c.free()
+			v_local_c.free()
+			k_conc_c.free()
+			v_conc_c.free()
+			k_after_pin.free()
+			v_after_pin.free()
+			k00.free()
+		}
+	}
+	_ = rep_a.delete(k02, make_ts(200, 0, 1)!)!
+	_ = rep_a.delete(k07, make_ts(201, 0, 1)!)!
+	_ = rep_a.put(k05, v05_a, make_ts(202, 0, 1)!)!
+	for i in 12 .. 18 {
+		k := make_snap_key(`k`, i)
+		v := make_snap_val(`n`, i)
+		_ = rep_a.put(k, v, make_ts(u64(210 + i), 0, 1)!)!
+		unsafe {
+			k.free()
+			v.free()
+		}
+	}
+	_ = rep_b.merge(&rep_a)!
+	gc_r := rep_a.gc_tombstones(rep_b.version_vector())!
+	assert gc_r.tombstones_reclaimed == 2
+	assert rep_a.has_gc_horizon()
+
+	// Capture exact oracle copy of A right before pinning.
+	_ = rep_a_at_pin.merge(&rep_a)!
+
+	// Meanwhile C makes concurrent offline writes (including concurrent conflict on k05).
+	_ = rep_c.put(k_local_c, v_local_c, make_ts(205, 0, 3)!)!
+	_ = rep_c.put(k05, v05_c, make_ts(206, 0, 3)!)!
+	_ = rep_c_oracle.put(k_local_c, v_local_c, make_ts(205, 0, 3)!)!
+	_ = rep_c_oracle.put(k05, v05_c, make_ts(206, 0, 3)!)!
+
+	// Step 3: Delta export to lagging C fails closed with err_unsafe_gc_horizon (252011).
+	if mut cs := rep_a.export_changeset_since(rep_c.version_vector()) {
+		cs.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_unsafe_gc_horizon
+		errors.destroy_error(err)
+	}
+
+	// Step 4: Pin immutable snapshot on A, then mutate + GC A concurrently during export!
+	mut snap := rep_a.pin_snapshot()!
+	defer {
+		snap.destroy()
+	}
+	pin_gen := snap.generation()
+	assert pin_gen == rep_a.generation()
+
+	_ = rep_a.delete(k00, make_ts(500, 0, 1)!)!
+	_ = rep_a.put(k_after_pin, v_after_pin, make_ts(501, 0, 1)!)!
+	_ = rep_b.merge(&rep_a)!
+	_ = rep_a.gc_tombstones(rep_b.version_vector())!
+	assert rep_a.generation() > pin_gen
+	assert snap.generation() == pin_gen
+
+	// Step 5: Stream paginated snapshot (max_records = 2 -> 8 pages!) over wire into SnapshotStaging.
+	c_start_gen := rep_c.generation()
+	dec_lim := rep_c.snapshot_decode_limits(4096)!
+	mut staging := new_snapshot_staging(dec_lim)!
+	defer {
+		staging.destroy()
+	}
+	page_lim := PageLimits{
+		max_records: 2
+		max_bytes:   4096
+	}
+	mut cur := u64(0)
+	mut pages := 0
+	for {
+		mut pg := snap.export_page(cur, page_lim)!
+		pv := pg.view()!
+		assert pv.generation == pin_gen
+		assert pv.cursor == cur
+		assert pv.digest.is_valid()
+		sz := pg.encoded_size()
+		mut wire := []u8{len: sz, cap: sz}
+		written := pg.encode_into(mut wire) or {
+			pg.destroy()
+			unsafe { wire.free() }
+			return err
+		}
+		assert written == sz
+		pg.destroy()
+
+		mut dec_pg := decode_snapshot_page(wire, 4096) or {
+			unsafe { wire.free() }
+			return err
+		}
+		unsafe { wire.free() }
+		staging.stage_page(&dec_pg) or {
+			dec_pg.destroy()
+			return err
+		}
+		pages++
+		is_last := dec_pg.is_last()
+		cur = dec_pg.next_cursor()
+		dec_pg.destroy()
+
+		if pages == 1 {
+			// Incomplete staging MUST NOT merge!
+			assert !staging.is_complete()
+			if _ := rep_c.merge_staged_snapshot(&staging, c_start_gen) {
+				assert false
+			} else {
+				assert errors.code_of(err) == err_snapshot_incomplete
+				errors.destroy_error(err)
+			}
+			// Simulate concurrent local write on C midway through paging!
+			_ = rep_c.put(k_conc_c, v_conc_c, make_ts(300, 0, 3)!)!
+			_ = rep_c_oracle.put(k_conc_c, v_conc_c, make_ts(300, 0, 3)!)!
+		}
+		if is_last {
+			break
+		}
+	}
+	assert pages >= 8
+	assert staging.is_complete()
+
+	// Step 6: Stale local generation rejected fail-closed without mutating C!
+	gen_before_reject := rep_c.generation()
+	if _ := rep_c.merge_staged_snapshot(&staging, c_start_gen) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_generation_mismatch
+		errors.destroy_error(err)
+	}
+	assert rep_c.generation() == gen_before_reject
+
+	// Retry with current local generation -> single atomic causal merge!
+	mrep := rep_c.merge_staged_snapshot(&staging, rep_c.generation())!
+	oracle_mrep := rep_c_oracle.merge(&rep_a_at_pin)!
+	assert mrep.keys_merged == oracle_mrep.keys_merged
+	assert mrep.conflicts_active == 1 && oracle_mrep.conflicts_active == 1
+
+	// Bit-exact Merkle root comparison against in-memory merge oracle!
+	mut mt_c := rep_c.build_merkle_tree()!
+	mut mt_o := rep_c_oracle.build_merkle_tree()!
+	defer {
+		mt_c.destroy()
+		mt_o.destroy()
+	}
+	assert mt_c.root()!.equal(mt_o.root()!)
+
+	// Direct C1 assertions: keys on pages 2..8 preserved, deleted+GC'd keys not resurrected,
+	// concurrent local writes preserved, post-pin mutations on A absent.
+	mut dst := []u8{len: 64, cap: 64}
+	defer {
+		unsafe { dst.free() }
+	}
+	_, f02 := rep_c.get_value_copy_into(k02, mut dst)!
+	_, f07 := rep_c.get_value_copy_into(k07, mut dst)!
+	_, f_after := rep_c.get_value_copy_into(k_after_pin, mut dst)!
+	assert !f02 && !f07 && !f_after
+	_, f00 := rep_c.get_value_copy_into(k00, mut dst)!
+	assert f00
+	n_lc, f_lc := rep_c.get_value_copy_into(k_local_c, mut dst)!
+	assert f_lc && bytes_equal(dst[..n_lc], v_local_c)
+	n_cc, f_cc := rep_c.get_value_copy_into(k_conc_c, mut dst)!
+	assert f_cc && bytes_equal(dst[..n_cc], v_conc_c)
+	assert rep_c.has_conflict(k05)
+	for i in [1, 3, 4, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17] {
+		k := make_snap_key(`k`, i)
+		_, found := rep_c.get_value_copy_into(k, mut dst)!
+		unsafe { k.free() }
+		assert found
+	}
+	assert rep_c.has_gc_horizon()
+}
+
+fn test_paginated_snapshot_lww_and_empty_post_gc() ! {
+	r1 := clock.new_replica_id(1)!
+	r2 := clock.new_replica_id(2)!
+	lww_cfg := LocalReplicaConfig{
+		schema_version:      1
+		domain_tag:          'rm13.lww.v1'
+		conflict_mode:       .lww_hybrid_clock
+		tombstone_gc:        .gc_after_causal_stability
+		provenance_overflow: .reject_when_full
+		max_keys:            32
+		max_replicas:        4
+		max_counter:         1000
+		max_pending_dots:    16
+		max_siblings:        4
+		max_key_bytes:       64
+		max_value_bytes:     128
+		max_provenance:      8
+	}
+	mut a := new_local_replica(r1, lww_cfg)!
+	mut b := new_local_replica(r2, lww_cfg)!
+	mut b_oracle := new_local_replica(r2, lww_cfg)!
+	defer {
+		a.destroy()
+		b.destroy()
+		b_oracle.destroy()
+	}
+	for i in 0 .. 10 {
+		k := make_snap_key(`l`, i)
+		va := make_snap_val(`a`, i)
+		vb := make_snap_val(`b`, i)
+		_ = a.put(k, va, make_ts(u64(100 + i * 10), 0, 1)!)!
+		if i % 2 == 0 {
+			_ = b.put(k, vb, make_ts(u64(105 + i * 10), 0, 2)!)!
+			_ = b_oracle.put(k, vb, make_ts(u64(105 + i * 10), 0, 2)!)!
+		}
+		unsafe {
+			k.free()
+			va.free()
+			vb.free()
+		}
+	}
+	mut snap := a.pin_snapshot()!
+	defer {
+		snap.destroy()
+	}
+	lim := b.snapshot_decode_limits(2048)!
+	mut stg := new_snapshot_staging(lim)!
+	defer {
+		stg.destroy()
+	}
+	mut cur := u64(0)
+	for {
+		mut pg := snap.export_page(cur, PageLimits{ max_records: 3, max_bytes: 2048 })!
+		stg.stage_page(&pg)!
+		done := pg.is_last()
+		cur = pg.next_cursor()
+		pg.destroy()
+		if done {
+			break
+		}
+	}
+	_ = b.merge_staged_snapshot(&stg, b.generation())!
+	_ = b_oracle.merge(&a)!
+	mut mt_b := b.build_merkle_tree()!
+	mut mt_o := b_oracle.build_merkle_tree()!
+	defer {
+		mt_b.destroy()
+		mt_o.destroy()
+	}
+	assert mt_b.root()!.equal(mt_o.root()!)
+
+	// 0-entry post-GC source replica: delete and GC all keys, verify receiver removes them cleanly.
+	mv_cfg := default_lr_cfg()
+	mut src := new_local_replica(r1, mv_cfg)!
+	mut dst_r := new_local_replica(r2, mv_cfg)!
+	defer {
+		src.destroy()
+		dst_r.destroy()
+	}
+	kd := make_snap_key(`d`, 1)
+	vd := make_snap_val(`d`, 1)
+	defer {
+		unsafe {
+			kd.free()
+			vd.free()
+		}
+	}
+	_ = src.put(kd, vd, make_ts(100, 0, 1)!)!
+	_ = dst_r.merge(&src)!
+	_ = src.delete(kd, make_ts(200, 0, 1)!)!
+	mut hor := src.version_vector().clone()!
+	defer {
+		hor.destroy()
+	}
+	_ = src.gc_tombstones(&hor)!
+	assert src.key_count() == 0 && src.has_gc_horizon()
+
+	mut snap0 := src.pin_snapshot()!
+	defer {
+		snap0.destroy()
+	}
+	mut pg0 := snap0.export_page(0, PageLimits{ max_records: 4, max_bytes: 2048 })!
+	defer {
+		pg0.destroy()
+	}
+	assert pg0.is_last() && pg0.total_entries() == 0 && pg0.record_count() == 0
+	mut stg0 := new_snapshot_staging(dst_r.snapshot_decode_limits(2048)!)!
+	defer {
+		stg0.destroy()
+	}
+	stg0.stage_page(&pg0)!
+	_ = dst_r.merge_staged_snapshot(&stg0, dst_r.generation())!
+	assert dst_r.key_count() == 0 && dst_r.has_gc_horizon()
+}
+
+fn test_paginated_snapshot_error_guards_and_tamper() ! {
+	r1 := clock.new_replica_id(1)!
+	r2 := clock.new_replica_id(2)!
+	cfg := default_lr_cfg()
+	mut src := new_local_replica(r1, cfg)!
+	mut dst_r := new_local_replica(r2, cfg)!
+	defer {
+		src.destroy()
+		dst_r.destroy()
+	}
+	for i in 0 .. 6 {
+		k := make_snap_key(`g`, i)
+		v := make_snap_val(`g`, i)
+		_ = src.put(k, v, make_ts(u64(100 + i), 0, 1)!)!
+		unsafe {
+			k.free()
+			v.free()
+		}
+	}
+	mut snap1 := src.pin_snapshot()!
+	defer {
+		snap1.destroy()
+	}
+	// Mutate src to create a second distinct generation.
+	kx := make_snap_key(`g`, 9)
+	vx := make_snap_val(`g`, 9)
+	defer {
+		unsafe {
+			kx.free()
+			vx.free()
+		}
+	}
+	_ = src.put(kx, vx, make_ts(200, 0, 1)!)!
+	mut snap2 := src.pin_snapshot()!
+	defer {
+		snap2.destroy()
+	}
+
+	plim := PageLimits{
+		max_records: 2
+		max_bytes:   2048
+	}
+	mut p0 := snap1.export_page(0, plim)!
+	mut p1 := snap1.export_page(p0.next_cursor(), plim)!
+	mut p2 := snap1.export_page(p1.next_cursor(), plim)!
+	mut p1_gen2 := snap2.export_page(p0.next_cursor(), plim)!
+	defer {
+		p0.destroy()
+		p1.destroy()
+		p2.destroy()
+		p1_gen2.destroy()
+	}
+
+	// 1-byte-short encode leaves dst untouched.
+	sz := p0.encoded_size()
+	mut short_buf := []u8{len: sz - 1, cap: sz - 1, init: 0x33}
+	defer {
+		unsafe { short_buf.free() }
+	}
+	if _ := p0.encode_into(mut short_buf) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_buffer_too_small
+		errors.destroy_error(err)
+	}
+	for b in short_buf {
+		assert b == 0x33
+	}
+
+	// Tampered body byte -> err_digest_mismatch (252023).
+	mut raw := []u8{len: sz, cap: sz}
+	defer {
+		unsafe { raw.free() }
+	}
+	_ = p0.encode_into(mut raw)!
+	raw[raw.len - 1] ^= 0x01
+	if mut bad := decode_snapshot_page(raw, 2048) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_digest_mismatch
+		errors.destroy_error(err)
+	}
+
+	// Staging guards: out-of-order first page, duplicate page, gap page, cross-generation page, extra page after is_last.
+	mut stg := new_snapshot_staging(dst_r.snapshot_decode_limits(2048)!)!
+	defer {
+		stg.destroy()
+	}
+	if _ := stg.stage_page(&p1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_page_order
+		errors.destroy_error(err)
+	}
+	assert !stg.has_header()
+
+	stg.stage_page(&p0)!
+	// Duplicate p0 rejected atomically.
+	if _ := stg.stage_page(&p0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_page_order
+		errors.destroy_error(err)
+	}
+	// Skipped p1 (giving p2 directly) rejected atomically.
+	if _ := stg.stage_page(&p2) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_page_order
+		errors.destroy_error(err)
+	}
+	// Cross-generation page rejected atomically.
+	if _ := stg.stage_page(&p1_gen2) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_generation_mismatch
+		errors.destroy_error(err)
+	}
+	assert stg.pages_staged() == 1 && stg.expected_cursor() == p0.next_cursor()
+
+	// Complete staging cleanly, then extra page rejected.
+	stg.stage_page(&p1)!
+	stg.stage_page(&p2)!
+	assert stg.is_complete()
+	if _ := stg.stage_page(&p2) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_page_order
+		errors.destroy_error(err)
+	}
+
+	// Membership epoch mismatch on merge leaves target untouched.
+	dst_r.advance_membership_epoch(2)!
+	gen_before := dst_r.generation()
+	if _ := dst_r.merge_staged_snapshot(&stg, gen_before) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_membership_epoch_mismatch
+		errors.destroy_error(err)
+	}
+	assert dst_r.generation() == gen_before && dst_r.key_count() == 0
+
+	// Schema mismatch leaves target untouched.
+	mut wrong_schema := new_local_replica(r2, LocalReplicaConfig{
+		...cfg
+		schema_version: 2
+	})!
+	defer {
+		wrong_schema.destroy()
+	}
+	if _ := wrong_schema.merge_staged_snapshot(&stg, wrong_schema.generation()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_schema_mismatch
+		errors.destroy_error(err)
+	}
+	assert wrong_schema.key_count() == 0
+
+	// Zero-value teardown idempotency.
+	mut zp := PinnedSnapshot{}
+	zp.destroy()
+	mut zpg := SnapshotPage{}
+	zpg.destroy()
+	mut zs := SnapshotStaging{}
+	zs.destroy()
+}
+
+fn shared_snapshot_writer(sr_in SharedReplica, worker_id u64, count int) {
+	mut sr := sr_in
+	for i in 0 .. count {
+		k := make_snap_key(u8(`w` + int(worker_id % 3)), int(worker_id) * 100 + i)
+		v := make_snap_val(`t`, i)
+		ts := make_ts(u64(1000 + int(worker_id) * 100 + i), 0, worker_id) or {
+			errors.destroy_error(err)
+			unsafe {
+				k.free()
+				v.free()
+			}
+			return
+		}
+		if _ := sr.put(k, v, ts) {
+		} else {
+			errors.destroy_error(err)
+		}
+		unsafe {
+			k.free()
+			v.free()
+		}
+	}
+}
+
+fn shared_snapshot_pinner(sr SharedReplica, rounds int) {
+	for _ in 0 .. rounds {
+		_ = sr.generation()
+		_ = sr.membership_epoch()
+		_ = sr.has_gc_horizon()
+		if mut snap := sr.pin_snapshot() {
+			mut cur := u64(0)
+			for {
+				if mut pg := snap.export_page(cur, PageLimits{ max_records: 4, max_bytes: 4096 }) {
+					done := pg.is_last()
+					cur = pg.next_cursor()
+					pg.destroy()
+					if done {
+						break
+					}
+				} else {
+					errors.destroy_error(err)
+					break
+				}
+			}
+			snap.destroy()
+		} else {
+			errors.destroy_error(err)
+		}
+	}
+}
+
+fn test_paginated_snapshot_cross_incarnation_lww_gc_and_rollback() ! {
+	r_a := clock.new_replica_id(1)!
+	r_x := clock.new_replica_id(2)!
+	r_c := clock.new_replica_id(3)!
+	cfg := default_lr_cfg()
+
+	// 1. Adv-C1: Two incarnations of relay X both at generation 2, epoch 1, total_entries = 2.
+	// Mixing page 0 from incarnation 2 and page 1 from incarnation 1 MUST fail closed!
+	mut writer_a := new_local_replica(r_a, cfg)!
+	mut relay_old := new_local_replica(r_x, cfg)!
+	mut relay_new := new_local_replica(r_x, cfg)!
+	mut recv := new_local_replica(r_c, cfg)!
+	defer {
+		writer_a.destroy()
+		relay_old.destroy()
+		relay_new.destroy()
+		recv.destroy()
+	}
+	ka := [u8(`a`), `1`]
+	kb := [u8(`b`), `1`]
+	kc := [u8(`c`), `1`]
+	va := [u8(`v`), `a`]
+	vb := [u8(`v`), `b`]
+	vc := [u8(`v`), `c`]
+	defer {
+		unsafe {
+			ka.free()
+			kb.free()
+			kc.free()
+			va.free()
+			vb.free()
+			vc.free()
+		}
+	}
+	_ = writer_a.put(kc, vc, make_ts(100, 0, 1)!)!
+	_ = writer_a.put(ka, va, make_ts(101, 0, 1)!)!
+	_ = relay_old.merge(&writer_a)!
+	assert relay_old.generation() == 2 && relay_old.key_count() == 2
+	mut snap_old := relay_old.pin_snapshot()!
+	defer {
+		snap_old.destroy()
+	}
+
+	// Writer A deletes kc, GCs kc, and inserts kb; reconstructed relay_new merges A -> gen 2, 2 keys.
+	_ = writer_a.delete(kc, make_ts(200, 0, 1)!)!
+	mut h_a := writer_a.version_vector().clone()!
+	defer {
+		h_a.destroy()
+	}
+	_ = writer_a.gc_tombstones(&h_a)!
+	_ = writer_a.put(kb, vb, make_ts(201, 0, 1)!)!
+	_ = relay_new.merge(&writer_a)!
+	assert relay_new.generation() == 2 && relay_new.key_count() == 2
+	mut snap_new := relay_new.pin_snapshot()!
+	defer {
+		snap_new.destroy()
+	}
+	assert !snap_old.snapshot_digest().equal(snap_new.snapshot_digest())
+
+	plim1 := PageLimits{
+		max_records: 1
+		max_bytes:   2048
+	}
+	mut p0_new := snap_new.export_page(0, plim1)!
+	mut p1_old := snap_old.export_page(1, plim1)!
+	mut p1_new := snap_new.export_page(1, plim1)!
+	defer {
+		p0_new.destroy()
+		p1_old.destroy()
+		p1_new.destroy()
+	}
+	mut stg := new_snapshot_staging(recv.snapshot_decode_limits(2048)!)!
+	defer {
+		stg.destroy()
+	}
+	stg.stage_page(&p0_new)!
+	if _ := stg.stage_page(&p1_old) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_digest_mismatch
+		errors.destroy_error(err)
+	}
+	// Staging state remained completely intact after rejection; retrying valid p1_new succeeds!
+	assert stg.pages_staged() == 1 && stg.staged_entries() == 1 && !stg.is_complete()
+	stg.stage_page(&p1_new)!
+	assert stg.is_complete()
+	_ = recv.merge_staged_snapshot(&stg, recv.generation())!
+	// Full CRDT-state oracle check: VV, DVV, GC horizon, and key set match relay_new!
+	assert recv.version_vector().compare(relay_new.version_vector())! == .equal
+	assert recv.has_gc_horizon() && recv.gc_horizon().compare(relay_new.gc_horizon())! == .equal
+	min_b := snap_new.min_page_bytes()!
+	mut p_tight := snap_new.export_page(0, PageLimits{ max_records: 1, max_bytes: min_b })!
+	assert p_tight.encoded_size() <= min_b
+	p_tight.destroy()
+
+	// 2. Adv-H1: 3-state LWW GC + recreation + stale replay permutation regression!
+	lww_cfg := LocalReplicaConfig{
+		...cfg
+		conflict_mode: .lww_hybrid_clock
+	}
+	mut lww_a := new_local_replica(r_a, lww_cfg)!
+	mut lww_stale := new_local_replica(r_x, lww_cfg)!
+	mut lww_c := new_local_replica(r_c, lww_cfg)!
+	defer {
+		lww_a.destroy()
+		lww_stale.destroy()
+		lww_c.destroy()
+	}
+	v_old := [u8(`o`), `l`, `d`]
+	v_new := [u8(`n`), `e`, `w`]
+	defer {
+		unsafe {
+			v_old.free()
+			v_new.free()
+		}
+	}
+	_ = lww_a.put(ka, v_old, make_ts(100, 0, 1)!)!
+	_ = lww_stale.merge(&lww_a)! // retains ka=old @ ts=100 (dot A:1)
+	_ = lww_a.delete(ka, make_ts(200, 0, 1)!)!
+	mut h_lww := lww_a.version_vector().clone()!
+	defer {
+		h_lww.destroy()
+	}
+	_ = lww_a.gc_tombstones(&h_lww)!
+	_ = lww_c.put(ka, v_new, make_ts(50, 0, 3)!)! // genuinely concurrent lower HLC
+
+	// Order 1: lww_a merges C, then replays lww_stale via staged snapshot.
+	mut ord1 := new_local_replica(r_a, lww_cfg)!
+	mut ord2 := new_local_replica(r_a, lww_cfg)!
+	defer {
+		ord1.destroy()
+		ord2.destroy()
+	}
+	_ = ord1.merge(&lww_a)!
+	_ = ord1.merge(&lww_c)!
+	mut snap_stale := lww_stale.pin_snapshot()!
+	defer {
+		snap_stale.destroy()
+	}
+	mut pg_st := snap_stale.export_page(0, PageLimits{ max_records: 8, max_bytes: 2048 })!
+	defer {
+		pg_st.destroy()
+	}
+	mut stg_st := new_snapshot_staging(ord1.snapshot_decode_limits(2048)!)!
+	defer {
+		stg_st.destroy()
+	}
+	stg_st.stage_page(&pg_st)!
+	_ = ord1.merge_staged_snapshot(&stg_st, ord1.generation())!
+
+	// Order 2: lww_a replays lww_stale first, then merges C.
+	_ = ord2.merge(&lww_a)!
+	_ = ord2.merge(&lww_stale)!
+	_ = ord2.merge(&lww_c)!
+
+	mut dst_buf := []u8{len: 16, cap: 16}
+	defer {
+		unsafe { dst_buf.free() }
+	}
+	n1, f1 := ord1.get_value_copy_into(ka, mut dst_buf)!
+	assert f1 && bytes_equal(dst_buf[..n1], v_new)
+	n2, f2 := ord2.get_value_copy_into(ka, mut dst_buf)!
+	assert f2 && bytes_equal(dst_buf[..n2], v_new)
+
+	// 3. Adv-H2: Inconsistent page 0 (VV > DVV) rejected cleanly by validate_snapshot_clock_invariants.
+	mut vv_hi := new_version_vector(clock.VectorClockConfig{ max_replicas: 4, max_counter: 100 })!
+	mut dvv_lo := clock.new_dotted_version_vector(clock.DotContextConfig{
+		max_replicas:     4
+		max_pending_dots: 8
+		max_counter:      100
+	})!
+	mut gc_empty := new_version_vector(clock.VectorClockConfig{ max_replicas: 4, max_counter: 100 })!
+	defer {
+		vv_hi.destroy()
+		dvv_lo.destroy()
+		gc_empty.destroy()
+	}
+	_ = vv_hi.increment(r_a)!
+	if _ := validate_snapshot_clock_invariants(&vv_hi, &dvv_lo, false, &gc_empty) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_encoding
+		errors.destroy_error(err)
+	}
+
+	// 4. Adv-H3: Contradictory LWW entry (LWW value != MV sibling value) rejected on decode.
+	mut snap_lww := lww_c.pin_snapshot()!
+	defer {
+		snap_lww.destroy()
+	}
+	mut pg_lww := snap_lww.export_page(0, PageLimits{ max_records: 4, max_bytes: 2048 })!
+	defer {
+		pg_lww.destroy()
+	}
+	mut bad_body := clone_bytes(pg_lww.body)
+	defer {
+		unsafe { bad_body.free() }
+	}
+	// Flip last byte of body (inside lww_val), leaving MV sibling value unchanged -> contradiction!
+	bad_body[bad_body.len - 1] ^= 0x01
+	vv_sz_l := int(read_u32_le(bad_body, 0))
+	dvv_sz_l := int(read_u32_le(bad_body, 4))
+	ent_start_l := 13 + vv_sz_l + dvv_sz_l
+	if mut bad_ents := decode_snapshot_page_entries(bad_body, ent_start_l, 1, .lww_hybrid_clock,
+		&snap_lww.dvv, []u8{}, lww_c.snapshot_decode_limits(2048)!)
+	{
+		lr_free_entries(mut bad_ents)
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_encoding
+		errors.destroy_error(err)
+	}
+
+	// 5. Adv-L1: Generation counter exhaustion fails closed with err_overflow without mutating state.
+	mut gen_cap := new_local_replica(r_a, cfg)!
+	defer {
+		gen_cap.destroy()
+	}
+	gen_cap.generation_val = max_u64
+	if _ := gen_cap.put(ka, va, make_ts(999, 0, 1)!) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	assert gen_cap.generation() == max_u64 && gen_cap.key_count() == 0
+}
+
+fn shared_snapshot_merger_worker(dst_in SharedReplica, src_in SharedReplica, rounds int) {
+	mut dst := dst_in
+	for _ in 0 .. rounds {
+		if mut snap := src_in.pin_snapshot() {
+			if lim := dst.snapshot_decode_limits(4096) {
+				if mut stg := new_snapshot_staging(lim) {
+					mut cur := u64(0)
+					mut ok_pages := true
+					for {
+						if mut pg := snap.export_page(cur, PageLimits{
+							max_records: 4
+							max_bytes:   4096
+						}) {
+							if _ := stg.stage_page(&pg) {
+							} else {
+								errors.destroy_error(err)
+								pg.destroy()
+								ok_pages = false
+								break
+							}
+							done := pg.is_last()
+							cur = pg.next_cursor()
+							pg.destroy()
+							if done {
+								break
+							}
+						} else {
+							errors.destroy_error(err)
+							ok_pages = false
+							break
+						}
+					}
+					if ok_pages && stg.is_complete() {
+						gen := dst.generation()
+						if _ := dst.merge_staged_snapshot(&stg, gen) {
+						} else {
+							code := errors.code_of(err)
+							errors.destroy_error(err)
+							assert code == err_generation_mismatch
+						}
+					}
+					stg.destroy()
+				} else {
+					errors.destroy_error(err)
+				}
+			} else {
+				errors.destroy_error(err)
+			}
+			snap.destroy()
+		} else {
+			errors.destroy_error(err)
+		}
+	}
+}
+
+fn test_shared_replica_concurrent_snapshot_pin_and_merge_tsan() ! {
+	r1 := clock.new_replica_id(1)!
+	r2 := clock.new_replica_id(2)!
+	cfg := LocalReplicaConfig{
+		schema_version:      1
+		domain_tag:          'tsan.snap.v1'
+		conflict_mode:       .multi_value_explicit
+		tombstone_gc:        .gc_after_causal_stability
+		provenance_overflow: .reject_when_full
+		max_keys:            128
+		max_replicas:        8
+		max_counter:         10_000
+		max_pending_dots:    64
+		max_siblings:        8
+		max_key_bytes:       64
+		max_value_bytes:     128
+		max_provenance:      16
+	}
+	mut sr := new_shared_replica(r1, cfg)!
+	mut dst_sr := new_shared_replica(r2, cfg)!
+	defer {
+		sr.destroy()
+		dst_sr.destroy()
+	}
+
+	mut threads := []thread{len: 5, cap: 5}
+	defer {
+		unsafe { threads.free() }
+	}
+	threads[0] = spawn shared_snapshot_writer(sr, 1, 12)
+	threads[1] = spawn shared_snapshot_writer(sr, 2, 12)
+	threads[2] = spawn shared_snapshot_pinner(sr, 6)
+	threads[3] = spawn shared_snapshot_writer(dst_sr, 3, 10)
+	threads[4] = spawn shared_snapshot_merger_worker(dst_sr, sr, 6)
+	threads.wait()
+
+	assert sr.key_count() == 24
+	assert sr.generation() >= 25
+
+	// Pin final snapshot from sr and commit into dst_sr via SharedReplica.merge_staged_snapshot.
+	mut snap := sr.pin_snapshot()!
+	defer {
+		snap.destroy()
+	}
+	mut stg := new_snapshot_staging(dst_sr.snapshot_decode_limits(4096)!)!
+	defer {
+		stg.destroy()
+	}
+	mut cur := u64(0)
+	for {
+		mut pg := snap.export_page(cur, PageLimits{ max_records: 5, max_bytes: 4096 })!
+		stg.stage_page(&pg)!
+		done := pg.is_last()
+		cur = pg.next_cursor()
+		pg.destroy()
+		if done {
+			break
+		}
+	}
+	mrep := dst_sr.merge_staged_snapshot(&stg, dst_sr.generation())!
+	assert mrep.keys_merged == 34
+	assert dst_sr.key_count() == 34
+	mut gc_c := dst_sr.gc_horizon_clone()!
+	gc_c.destroy()
+}

@@ -4,7 +4,41 @@ All notable changes to `radoxv/syncdata` are documented in this file.
 
 ## [Unreleased]
 
-- No unreleased changes since `0.1.0`.
+- No unreleased changes since `0.2.0`.
+
+## 0.2.0
+
+- Root module `syncdata` (`252019..252023`): added monotonic mutation
+  `generation()`, `membership_epoch()` / `advance_membership_epoch()`,
+  `has_gc_horizon()` / `gc_horizon()` accessors, and epoch-checked
+  `gc_tombstones_for_epoch()` on `LocalReplica` and `SharedReplica`.
+- Added immutable source snapshot pinning (`PinnedSnapshot` with snapshot-wide
+  SHA-256 commitment and `min_page_bytes()`), deterministic canonical paginated
+  wire export (`PageLimits` bounding total wire frame bytes, `SnapshotPage`,
+  `SnapshotPageView`, `decode_snapshot_page` with SHA-256 header+body integrity
+  verification), and full-state receiver staging (`SnapshotStaging`) plus
+  single atomic causal merge (`LocalReplica.merge_staged_snapshot` /
+  `SharedReplica.merge_staged_snapshot`) verified against
+  `expected_local_generation` so multi-page post-GC recovery never loses keys
+  covered by the remote DVV (causal invariant C1) or mixes pages across source
+  incarnations.
+- Hardened `.lww_hybrid_clock` state merge to apply causal dot-removal filtering
+  before LWW timestamp selection, preventing stale replays from resurrecting
+  reclaimed values over newer concurrent dots.
+- Submodule `syncdata.merkle`: added atomic incremental dirty-ancestor batch
+  updates (`MerkleTree.apply_batch`, `MerkleTree.put_batch`, `MerkleBatchOp`,
+  `BatchPutItem`, `BatchReport`) with full pre-validation/sequence simulation
+  (including transitory `max_entries` overflow and borrowed-view snapshotting)
+  and single-pass bottom-up rehashing of dirty internal ancestors only.
+- Submodule `syncdata.merkle`: added wire-serializable bounded subtree export
+  and remote comparison (`SubtreePrefix` + wire codec, `SubtreeLimits`,
+  `SubtreeSnapshot`, `decode_subtree_snapshot`, `MerkleTree.export_subtree`,
+  `MerkleTree.diff_subtree`, `MerkleTree.diff_subtree_checked`, `SubtreeDiff`)
+  with structural `max_depth`, root-expansion, cross-round digest binding, and
+  expanded internal node SHA-256 integrity checks.
+- Tooling & CI: parameterized `Makefile` `ext-probe` against `$(VERSION)`,
+  synced `.github/workflows/ci.yml` `v_deps`, and enabled
+  `attach_drift_evidence: true` in `.github/workflows/release.yml`.
 
 ## 0.1.0
 
