@@ -20,12 +20,32 @@ inclusion proofs, and incremental compaction-aware change journals:
   - **Leaf node:** `SHA-256(0x01 || u32_le(schema_version) || u32_le(domain.len) || domain || u32_le(key.len) || key || u32_le(val.len) || val)`
   - **Internal node:** `SHA-256(0x02 || u32_le(schema_version) || u32_le(domain.len) || domain || u16_le(bit_pos) || left_32bytes || right_32bytes)`
   - Order-independent `root() !MerkleDigest` and `snapshot_digest() !SnapshotDigest`.
-  - `put(key, value) !`, `remove(key) !bool`, `contains(key) bool`,
+  - `put(key, value) !`, `remove(key) !bool`, `apply_batch(ops) !BatchReport`,
+    `put_batch(items) !BatchReport`, `contains(key) bool`,
     `get_view(key) ?[]u8`, `get_copy_into(key, mut dst) !(int, bool)`,
     `key_at(i) ![]u8`.
+  - **Incremental Dirty-Ancestor Batch Updates:** `apply_batch` and `put_batch`
+    perform complete pre-validation and exact sequence simulation (including
+    transitory `max_entries` overflow and upfront cloning of caller-borrowed
+    views) before mutating any state, then recompute every dirty internal
+    ancestor at most once in a single bottom-up pass with roots and proofs
+    bit-identical to sequential operations and full rebuilds.
   - `diff(other &MerkleTree) !DiffReport` — skips identical subtrees in $O(1)$
     and reports `only_in_left`, `only_in_right`, `modified`, `nodes_compared`,
     and `subtrees_skipped`. Rejects schema/domain mismatch fail-closed.
+  - **Serializable Subtree Wire Sync:** `SubtreePrefix` (with 34-byte
+    `encode_into` / `decode_subtree_prefix`),
+    `export_subtree(prefix, limits) !SubtreeSnapshot`,
+    `SubtreeSnapshot.encode_into` / `decode_subtree_snapshot` (`SMS1`, verifying
+    canonical pre-order, `max_depth`, expanded root node, routing bits, leaf key
+    routing hashes, and every expanded internal node's SHA-256 integrity digest
+    on decode; opaque leaf values and unexpanded frontier digests require proofs
+    or follow-up expansion), and
+    `diff_subtree(remote &SubtreeSnapshot) !SubtreeDiff` /
+    `diff_subtree_checked(remote, expected_tree_root, expected_prefix, expected_subtree_digest)`
+    returning resolved key differences plus strictly deeper divergent frontier
+    `SubtreePrefix`es and expected frontier digests for bounded cross-round
+    wire anti-entropy.
   - `prove(key) !InclusionProof` and standalone
     `verify_inclusion_proof(root, schema_version, domain_tag, key, value, proof) !`
     (plus `tree.verify_proof(key, value, proof) !`) and binary

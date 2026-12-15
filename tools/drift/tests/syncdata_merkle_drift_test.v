@@ -684,6 +684,250 @@ fn run_merkle_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			r_after := t.root()!
 			bool_out = t.len() == max_ent && r_before.equal(r_after)
 		}
+		'merkle_batch_dirty_ancestors_and_atomicity' {
+			n := int(ctx.when_int(case_id, 'int_input')!)
+			cap_lim := int(ctx.when_int(case_id, 'int_limit')!)
+			cfg := mk_drift_tree_cfg(1, 'drift.batch.v1', n + 16)
+			mut t_batch := merkle.new_merkle_tree(cfg)!
+			mut t_oracle := merkle.new_merkle_tree(cfg)!
+			defer {
+				t_batch.destroy()
+				t_oracle.destroy()
+			}
+			mut keys := [][]u8{len: n, cap: n}
+			mut vals := [][]u8{len: n, cap: n}
+			mut items := []merkle.BatchPutItem{len: n, cap: n}
+			for i in 0 .. n {
+				k := [u8(`b`), u8(`0` + (i / 10)), u8(`0` + (i % 10))]
+				v := [u8(`v`), u8(`0` + (i / 10)), u8(`0` + (i % 10))]
+				keys[i] = k
+				vals[i] = v
+				items[i] = merkle.BatchPutItem{
+					key:   keys[i]
+					value: vals[i]
+				}
+				t_oracle.put(keys[i], vals[i])!
+			}
+			defer {
+				for i in 0 .. n {
+					unsafe {
+						keys[i].free()
+						vals[i].free()
+					}
+				}
+				keys.clear()
+				vals.clear()
+				unsafe {
+					keys.free()
+					vals.free()
+					items.free()
+				}
+			}
+			rep := t_batch.put_batch(items)!
+			rb := t_batch.root()!
+			ro := t_oracle.root()!
+			mut pr := t_batch.prove(keys[0])!
+			defer {
+				pr.destroy()
+			}
+			merkle.verify_inclusion_proof(ro, 1, 'drift.batch.v1', keys[0], vals[0], &pr)!
+			bool_out = rb.equal(ro) && t_batch.len() == n
+			// Single-pass bottom-up hashes exact n leaves + (n - 1) internal nodes.
+			bool_sec = rep.nodes_rehashed == n * 2 - 1
+
+			// Strict error atomicity on transitory max_entries overflow + unset op.
+			mut t_cap := merkle.new_merkle_tree(mk_drift_tree_cfg(1, 'drift.batch.cap.v1',
+				cap_lim))!
+			defer {
+				t_cap.destroy()
+			}
+			for i in 0 .. cap_lim - 1 {
+				t_cap.put(keys[i], vals[i])!
+			}
+			r_before := t_cap.root()!
+			mut bad_unset := []merkle.MerkleBatchOp{len: 2, cap: 2}
+			bad_unset[0] = merkle.MerkleBatchOp{
+				kind:  .put
+				key:   keys[cap_lim]
+				value: vals[cap_lim]
+			}
+			bad_unset[1] = merkle.MerkleBatchOp{
+				kind:  .unset
+				key:   keys[0]
+				value: vals[0]
+			}
+			defer {
+				unsafe { bad_unset.free() }
+			}
+			if _ := t_cap.apply_batch(bad_unset) {
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+
+			// Transitory overflow: put(k_a) -> cap_lim, put(k_b) -> cap_lim + 1 (FAIL), remove(k_0) -> cap_lim.
+			mut trans_ops := []merkle.MerkleBatchOp{len: 3, cap: 3}
+			trans_ops[0] = merkle.MerkleBatchOp{
+				kind:  .put
+				key:   keys[cap_lim]
+				value: vals[cap_lim]
+			}
+			trans_ops[1] = merkle.MerkleBatchOp{
+				kind:  .put
+				key:   keys[cap_lim + 1]
+				value: vals[cap_lim + 1]
+			}
+			trans_ops[2] = merkle.MerkleBatchOp{
+				kind: .remove
+				key:  keys[0]
+			}
+			defer {
+				unsafe { trans_ops.free() }
+			}
+			if _ := t_cap.apply_batch(trans_ops) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = cat_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			r_after := t_cap.root()!
+			bool_tert = t_cap.len() == cap_lim - 1 && r_before.equal(r_after)
+		}
+		'merkle_subtree_wire_sync_and_tamper' {
+			n := int(ctx.when_int(case_id, 'int_input')!)
+			depth := int(ctx.when_int(case_id, 'int_limit')!)
+			cfg := mk_drift_tree_cfg(1, 'drift.subtree.v1', n + 16)
+			mut ta := merkle.new_merkle_tree(cfg)!
+			mut tb := merkle.new_merkle_tree(cfg)!
+			mut t_sch := merkle.new_merkle_tree(mk_drift_tree_cfg(2, 'drift.subtree.v1',
+				n + 16))!
+			defer {
+				ta.destroy()
+				tb.destroy()
+				t_sch.destroy()
+			}
+			for i in 0 .. n {
+				k := [u8(`s`), u8(`0` + (i / 10)), u8(`0` + (i % 10))]
+				va := [u8(`a`), u8(`0` + (i % 10))]
+				ta.put(k, va)!
+				if i == 5 {
+					vb := [u8(`b`), `5`]
+					tb.put(k, vb)!
+					unsafe { vb.free() }
+				} else if i != 12 {
+					tb.put(k, va)!
+				}
+				unsafe {
+					k.free()
+					va.free()
+				}
+			}
+			kr := [u8(`z`), `9`, `9`]
+			vr := [u8(`r`), `9`]
+			defer {
+				unsafe {
+					kr.free()
+					vr.free()
+				}
+			}
+			tb.put(kr, vr)!
+
+			lim := merkle.SubtreeLimits{
+				max_depth:       depth
+				max_nodes:       16
+				max_key_bytes:   128
+				max_total_bytes: 65536
+			}
+			mut q := []merkle.SubtreePrefix{cap: 64}
+			mut q_dig := []merkle.MerkleDigest{cap: 64}
+			q << merkle.root_subtree_prefix()
+			q_dig << merkle.MerkleDigest{}
+			defer {
+				unsafe {
+					q.free()
+					q_dig.free()
+				}
+			}
+			mut head := 0
+			mut skipped := 0
+			mut cnt_l := 0
+			mut cnt_r := 0
+			mut cnt_m := 0
+			mut pinned_root := merkle.MerkleDigest{}
+			mut strict_progress := true
+			for head < q.len {
+				pfx := q[head]
+				exp_dig := q_dig[head]
+				head++
+				mut snap := tb.export_subtree(pfx, lim)!
+				sz := snap.encoded_size()
+				mut raw := []u8{len: sz, cap: sz}
+				_ = snap.encode_into(mut raw)!
+				snap.destroy()
+				mut dec := merkle.decode_subtree_snapshot(raw, lim)!
+				unsafe { raw.free() }
+				mut sd := if head == 1 {
+					ta.diff_subtree(&dec)!
+				} else {
+					ta.diff_subtree_checked(&dec, pinned_root, pfx, exp_dig)!
+				}
+				if head == 1 {
+					pinned_root = sd.remote_tree_root()
+				}
+				dec.destroy()
+				skipped += sd.subtrees_skipped()
+				cnt_l += sd.only_in_local_count()
+				cnt_r += sd.only_in_remote_count()
+				cnt_m += sd.modified_count()
+				for i in 0 .. sd.divergent_prefix_count() {
+					npfx := sd.divergent_prefix_at(i)!
+					if npfx.prefix_len <= pfx.prefix_len {
+						strict_progress = false
+					}
+					q << npfx
+					q_dig << sd.divergent_digest_at(i)!
+				}
+				sd.destroy()
+			}
+			mut oracle := ta.diff(&tb)!
+			defer {
+				oracle.destroy()
+			}
+			int_out = i64(cnt_m)
+			int_sec = i64(cnt_l)
+			int_tert = i64(cnt_r)
+			bool_out = strict_progress && cnt_m == oracle.modified_count()
+				&& cnt_l == oracle.only_in_left_count() && cnt_r == oracle.only_in_right_count()
+			bool_sec = skipped > 0
+
+			// Schema mismatch rejected + tampered serialized subtree rejected.
+			mut root_snap := tb.export_subtree(merkle.root_subtree_prefix(), lim)!
+			defer {
+				root_snap.destroy()
+			}
+			if mut bad_sd := t_sch.diff_subtree(&root_snap) {
+				bad_sd.destroy()
+			} else {
+				bool_tert = errors.code_of(err) == merkle.err_schema_mismatch
+				errors.destroy_error(err)
+			}
+			rsz := root_snap.encoded_size()
+			mut rraw := []u8{len: rsz, cap: rsz}
+			defer {
+				unsafe { rraw.free() }
+			}
+			_ = root_snap.encode_into(mut rraw)!
+			rraw[116 + 'drift.subtree.v1'.len + 80 + 16] ^= 0x01
+			if mut bad_dec := merkle.decode_subtree_snapshot(rraw, lim) {
+				bad_dec.destroy()
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = cat_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -735,6 +979,8 @@ fn test_syncdata_merkle_contract() ! {
 		'merkle-journal-compaction-expired-cursor',
 		'merkle-journal-cursor-validation-and-cancel',
 		'merkle-zero-and-unset-rejected',
+		'merkle-batch-dirty-ancestors-and-atomicity',
+		'merkle-subtree-wire-sync-and-tamper',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'syncdata-merkle'

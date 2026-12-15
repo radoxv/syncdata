@@ -16,14 +16,16 @@ descriptor):
   `LamportClock`) hold zero heap allocations and need no teardown (though
   `LamportClock.destroy()` is provided for symmetry).
 - **`syncdata.merkle`:** `MerkleTree`, `SnapshotDigest`, `InclusionProof`,
-  `DiffReport`, `ChangeRecord`, `ChangeDelta`, `ChangeJournal`. Pure value
-  types (`MerkleDigest`, `ProofStep`, `ChangeCursor`) hold zero heap pointers;
-  `ChangeRecordView` holds borrowed slices valid only while its parent
-  `ChangeDelta` is alive and unmutated.
+  `DiffReport`, `SubtreeSnapshot`, `SubtreeDiff`, `ChangeRecord`, `ChangeDelta`,
+  `ChangeJournal`. Pure value types (`MerkleDigest`, `ProofStep`, `SubtreePrefix`,
+  `BatchReport`, `ChangeCursor`) hold zero heap pointers; `ChangeRecordView`,
+  `SubtreeNodeView`, `MerkleBatchOp`, and `BatchPutItem` hold borrowed slices.
 - **`syncdata`:** `GCounter`, `PNCounter`, `LwwRegister`, `OrSet`,
   `MvRegister`, `Conflict`, `ResolvedConflict`, `ConflictProvenance`,
-  `ChangeSet`, `Replica[T]` (for non-owning value types `T` only),
-  `LocalReplica`, `SharedReplica`.
+  `ChangeSet`, `PinnedSnapshot`, `SnapshotPage`, `SnapshotStaging`,
+  `Replica[T]` (for non-owning value types `T` only), `LocalReplica`,
+  `SharedReplica`. `SnapshotPageView` holds a borrowed slice valid while its
+  owning `SnapshotPage` is alive.
 - **`syncdata.replica`:** `Membership`, `LogEntry`, `ReplicatedLog`,
   `ReplicaSnapshot`, `RpcMessage`, `RaftReplica`, `ClusterSim`. Pure value
   types (`ReplicaStatus`, `ReadResult`, `ClusterRunReport`) hold zero heap
@@ -61,11 +63,14 @@ inside long-lived owning structs).
     `since`, `compact_through`, and `sync` are serialized under its internal
     mutex.
   - `syncdata.SharedReplica` — wraps `LocalReplica` under an internal mutex
-    with full read/write/conflict/merge/delta/GC/Merkle symmetry (`put`,
-    `delete`, `get_value_copy_into`, `has_conflict`, `conflict`,
+    with full read/write/conflict/merge/delta/GC/snapshot/Merkle symmetry
+    (`put`, `delete`, `get_value_copy_into`, `has_conflict`, `conflict`,
     `apply_resolution`, `merge`, `apply_changeset`, `export_changeset_since`,
-    `gc_tombstones`, `version_vector_clone`, `provenance_count`,
-    `provenance_clone_at`, `build_merkle_tree`, `key_count`).
+    `gc_tombstones`, `gc_tombstones_for_epoch`, `has_gc_horizon`,
+    `gc_horizon_clone`, `generation`, `membership_epoch`,
+    `advance_membership_epoch`, `pin_snapshot`, `merge_staged_snapshot`,
+    `version_vector_clone`, `provenance_count`, `provenance_clone_at`,
+    `build_merkle_tree`, `key_count`).
 - **Single-owner / externally synchronized types:** all other types
   (`VectorClock`, `DottedVersionVector`, `MerkleTree`, concrete CRDTs,
   `LocalReplica`, `ReplicatedLog`, `RaftReplica`, `ClusterSim`) carry zero

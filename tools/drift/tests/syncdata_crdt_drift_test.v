@@ -759,6 +759,288 @@ fn run_syncdata_crdt_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				errors.destroy_error(err)
 			}
 		}
+		'paginated_snapshot_c1_and_gc' {
+			n_keys := int(ctx.when_int(case_id, 'int_input')!)
+			max_rec := int(ctx.when_int(case_id, 'int_limit')!)
+			r_a := clock.new_replica_id(1)!
+			r_b := clock.new_replica_id(2)!
+			r_c := clock.new_replica_id(3)!
+			cfg := syncdata.LocalReplicaConfig{
+				schema_version:      1
+				domain_tag:          'drift.rm13.v1'
+				conflict_mode:       .multi_value_explicit
+				tombstone_gc:        .gc_after_causal_stability
+				provenance_overflow: .reject_when_full
+				max_keys:            64
+				max_replicas:        8
+				max_counter:         10_000
+				max_pending_dots:    64
+				max_siblings:        8
+				max_key_bytes:       64
+				max_value_bytes:     128
+				max_provenance:      8
+			}
+			mut rep_a := syncdata.new_local_replica(r_a, cfg)!
+			mut rep_b := syncdata.new_local_replica(r_b, cfg)!
+			mut rep_c := syncdata.new_local_replica(r_c, cfg)!
+			mut rep_a_pin_oracle := syncdata.new_local_replica(r_a, cfg)!
+			mut rep_c_oracle := syncdata.new_local_replica(r_c, cfg)!
+			defer {
+				rep_a.destroy()
+				rep_b.destroy()
+				rep_c.destroy()
+				rep_a_pin_oracle.destroy()
+				rep_c_oracle.destroy()
+			}
+			for i in 0 .. n_keys {
+				k := [u8(`k`), u8(`0` + (i / 10)), u8(`0` + (i % 10))]
+				v := [u8(`v`), u8(`0` + (i / 10)), u8(`0` + (i % 10))]
+				_ = rep_a.put(k, v, drift_ts(u64(100 + i), 0, 1)!)!
+				unsafe {
+					k.free()
+					v.free()
+				}
+			}
+			_ = rep_b.merge(&rep_a)!
+			_ = rep_c.merge(&rep_a)!
+			_ = rep_c_oracle.merge(&rep_a)!
+
+			// C offline: A deletes k01, adds k_new, syncs with B, and GCs.
+			k_del := [u8(`k`), `0`, `1`]
+			k_new := [u8(`n`), `0`, `1`]
+			v_new := [u8(`w`), `0`, `1`]
+			k_loc := [u8(`c`), `0`, `1`]
+			v_loc := [u8(`l`), `0`, `1`]
+			k_post := [u8(`z`), `9`, `9`]
+			v_post := [u8(`p`), `9`, `9`]
+			defer {
+				unsafe {
+					k_del.free()
+					k_new.free()
+					v_new.free()
+					k_loc.free()
+					v_loc.free()
+					k_post.free()
+					v_post.free()
+				}
+			}
+			_ = rep_a.delete(k_del, drift_ts(200, 0, 1)!)!
+			_ = rep_a.put(k_new, v_new, drift_ts(201, 0, 1)!)!
+			_ = rep_b.merge(&rep_a)!
+			_ = rep_a.gc_tombstones(rep_b.version_vector())!
+			bool_out = rep_a.has_gc_horizon() && rep_a.gc_horizon().get(r_a) > 0
+			_ = rep_a_pin_oracle.merge(&rep_a)!
+
+			_ = rep_c.put(k_loc, v_loc, drift_ts(205, 0, 3)!)!
+			_ = rep_c_oracle.put(k_loc, v_loc, drift_ts(205, 0, 3)!)!
+
+			if mut cs := rep_a.export_changeset_since(rep_c.version_vector()) {
+				cs.destroy()
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+
+			// Pin immutable snapshot on A, then mutate A concurrently during export.
+			mut snap := rep_a.pin_snapshot()!
+			defer {
+				snap.destroy()
+			}
+			_ = rep_a.put(k_post, v_post, drift_ts(400, 0, 1)!)!
+
+			mut stg := syncdata.new_snapshot_staging(rep_c.snapshot_decode_limits(4096)!)!
+			defer {
+				stg.destroy()
+			}
+			plim := syncdata.PageLimits{
+				max_records: max_rec
+				max_bytes:   4096
+			}
+			mut cur := u64(0)
+			mut page_cnt := 0
+			for {
+				mut pg := snap.export_page(cur, plim)!
+				sz := pg.encoded_size()
+				mut wire := []u8{len: sz, cap: sz}
+				_ = pg.encode_into(mut wire)!
+				pg.destroy()
+				mut dec := syncdata.decode_snapshot_page(wire, 4096)!
+				unsafe { wire.free() }
+				stg.stage_page(&dec)!
+				page_cnt++
+				done := dec.is_last()
+				cur = dec.next_cursor()
+				dec.destroy()
+				if page_cnt == 1 {
+					if _ := rep_c.merge_staged_snapshot(&stg, rep_c.generation()) {
+					} else {
+						ok = false
+						err_code = '${errors.code_of(err)}'
+						category = cat_name(errors.category_of(err))
+						errors.destroy_error(err)
+					}
+				}
+				if done {
+					break
+				}
+			}
+
+			_ = rep_c.merge_staged_snapshot(&stg, rep_c.generation())!
+			_ = rep_c_oracle.merge(&rep_a_pin_oracle)!
+			mut mt_c := rep_c.build_merkle_tree()!
+			mut mt_o := rep_c_oracle.build_merkle_tree()!
+			defer {
+				mt_c.destroy()
+				mt_o.destroy()
+			}
+			bool_sec = page_cnt >= 3 && mt_c.root()!.equal(mt_o.root()!)
+				&& rep_c.version_vector().compare(rep_c_oracle.version_vector())! == .equal
+				&& rep_c.gc_horizon().compare(rep_c_oracle.gc_horizon())! == .equal
+
+			// Direct C1 & non-resurrection check: k_del absent, k_post absent, k_loc & page-2/3 keys present.
+			mut dst := []u8{len: 32, cap: 32}
+			defer {
+				unsafe { dst.free() }
+			}
+			_, f_del := rep_c.get_value_copy_into(k_del, mut dst)!
+			_, f_post := rep_c.get_value_copy_into(k_post, mut dst)!
+			_, f_loc := rep_c.get_value_copy_into(k_loc, mut dst)!
+			k_late := [u8(`k`), `0`, `9`]
+			defer {
+				unsafe { k_late.free() }
+			}
+			_, f_late := rep_c.get_value_copy_into(k_late, mut dst)!
+			bool_tert = !f_del && !f_post && f_loc && f_late && rep_c.has_gc_horizon()
+			// Expected live keys: n_keys (10) - 1 deleted + 1 new on A + 1 local on C = 11; wait: count = n_keys - 1 + 1 = 10 from A + 1 from C -> let's report A's pinned entries (10).
+			int_out = i64(snap.entry_count())
+		}
+		'snapshot_guards_and_epoch' {
+			n_keys := int(ctx.when_int(case_id, 'int_input')!)
+			max_rec := int(ctx.when_int(case_id, 'int_limit')!)
+			r1 := clock.new_replica_id(1)!
+			r2 := clock.new_replica_id(2)!
+			cfg := syncdata.LocalReplicaConfig{
+				schema_version:      1
+				domain_tag:          'drift.guard.v1'
+				conflict_mode:       .multi_value_explicit
+				tombstone_gc:        .gc_after_causal_stability
+				provenance_overflow: .reject_when_full
+				max_keys:            32
+				max_replicas:        4
+				max_counter:         1000
+				max_pending_dots:    16
+				max_siblings:        4
+				max_key_bytes:       64
+				max_value_bytes:     128
+				max_provenance:      8
+			}
+			mut src := syncdata.new_local_replica(r1, cfg)!
+			mut dst_r := syncdata.new_local_replica(r2, cfg)!
+			defer {
+				src.destroy()
+				dst_r.destroy()
+			}
+			for i in 0 .. n_keys {
+				k := [u8(`g`), u8(`0` + i)]
+				v := [u8(`v`), u8(`0` + i)]
+				_ = src.put(k, v, drift_ts(u64(100 + i), 0, 1)!)!
+				unsafe {
+					k.free()
+					v.free()
+				}
+			}
+			mut snap1 := src.pin_snapshot()!
+			defer {
+				snap1.destroy()
+			}
+			kx := [u8(`x`), `1`]
+			vx := [u8(`v`), `x`]
+			defer {
+				unsafe {
+					kx.free()
+					vx.free()
+				}
+			}
+			_ = src.put(kx, vx, drift_ts(200, 0, 1)!)!
+			mut snap2 := src.pin_snapshot()!
+			defer {
+				snap2.destroy()
+			}
+
+			plim := syncdata.PageLimits{
+				max_records: max_rec
+				max_bytes:   2048
+			}
+			mut p0 := snap1.export_page(0, plim)!
+			mut p1 := snap1.export_page(p0.next_cursor(), plim)!
+			mut p2 := snap1.export_page(p1.next_cursor(), plim)!
+			mut p1_g2 := snap2.export_page(p0.next_cursor(), plim)!
+			defer {
+				p0.destroy()
+				p1.destroy()
+				p2.destroy()
+				p1_g2.destroy()
+			}
+
+			// Out-of-order first page -> 252021 (err_page_order).
+			mut stg := syncdata.new_snapshot_staging(dst_r.snapshot_decode_limits(2048)!)!
+			defer {
+				stg.destroy()
+			}
+			if _ := stg.stage_page(&p1) {
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+
+			// Tampered page digest -> 252023 (err_digest_mismatch).
+			sz := p0.encoded_size()
+			mut raw := []u8{len: sz, cap: sz}
+			defer {
+				unsafe { raw.free() }
+			}
+			_ = p0.encode_into(mut raw)!
+			raw[raw.len - 1] ^= 0x01
+			if mut bad := syncdata.decode_snapshot_page(raw, 2048) {
+				bad.destroy()
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+
+			// Cross-generation page rejected (252019), staging intact.
+			stg.stage_page(&p0)!
+			if _ := stg.stage_page(&p1_g2) {
+			} else {
+				bool_sec = errors.code_of(err) == syncdata.err_generation_mismatch
+				errors.destroy_error(err)
+			}
+			stg.stage_page(&p1)!
+			stg.stage_page(&p2)!
+
+			// Local generation drift rejected (252019), target intact.
+			stale_gen := dst_r.generation()
+			_ = dst_r.put(kx, vx, drift_ts(300, 0, 2)!)!
+			gen_after_write := dst_r.generation()
+			if _ := dst_r.merge_staged_snapshot(&stg, stale_gen) {
+			} else {
+				int_tert = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			bool_out = dst_r.generation() == gen_after_write && dst_r.key_count() == 1
+
+			// Membership epoch change invalidates both gc_tombstones_for_epoch and merge_staged_snapshot (252020).
+			dst_r.advance_membership_epoch(2)!
+			gen_ep2 := dst_r.generation()
+			if _ := dst_r.merge_staged_snapshot(&stg, gen_ep2) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = cat_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			bool_tert = dst_r.generation() == gen_ep2 && dst_r.key_count() == 1
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -807,6 +1089,8 @@ fn test_syncdata_crdt_contract() ! {
 		'crdt-generic-replica-and-merkle-bridge',
 		'crdt-invalid-resolution-and-no-conflict',
 		'crdt-zero-and-unset-rejected',
+		'crdt-paginated-snapshot-c1-and-gc',
+		'crdt-snapshot-guards-and-epoch',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'syncdata-crdt'

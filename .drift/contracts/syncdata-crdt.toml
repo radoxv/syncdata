@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "syncdata-crdt"
-intent = "Verify associative, commutative, idempotent CRDT semilattices (GCounter, PNCounter, LwwRegister, add-wins OrSet, MvRegister, generic Replica[T], LocalReplica), schema-checked delta ChangeSet sync, explicit Conflict resolution preserving ConflictProvenance, causal-stability tombstone GC, Merkle anti-entropy projection, and honest non-global-invariant guarantees in syncdata."
+intent = "Verify associative, commutative, idempotent CRDT semilattices (GCounter, PNCounter, LwwRegister, add-wins OrSet, MvRegister, generic Replica[T], LocalReplica), schema-checked delta ChangeSet sync, immutable pinned paginated snapshot export and single atomic causal merge with generation and membership epoch guards, explicit Conflict resolution preserving ConflictProvenance, causal-stability tombstone GC, Merkle anti-entropy projection, and honest non-global-invariant guarantees in syncdata."
 
 [use]
 profile = "syncdata-api@1"
@@ -12,7 +12,7 @@ reads = []
 indirect = ["clock/clock.v", "clock/hlc.v", "clock/dvv.v", "merkle/merkle.v"]
 
 [bind]
-code = ["syncdata.v", "crdt.v", "changeset.v", "conflict.v"]
+code = ["syncdata.v", "crdt.v", "changeset.v", "conflict.v", "snapshot.v"]
 
 [cases.crdt-counters-aci-and-bounds]
 at = ["unit"]
@@ -126,6 +126,37 @@ then.error_code = "252002"
 then.category = "invalid_input"
 then.int_output = 252001
 then.int_secondary = 252005
+
+[cases.crdt-paginated-snapshot-c1-and-gc]
+at = ["unit"]
+writes = []
+when.operation = "paginated_snapshot_c1_and_gc"
+when.int_input = 10
+when.int_limit = 2
+then.ok = false
+then.error_code = "252022"
+then.category = "conflict"
+then.int_output = 10
+then.int_secondary = 252011
+then.bool_output = true
+then.bool_secondary = true
+then.bool_tertiary = true
+
+[cases.crdt-snapshot-guards-and-epoch]
+at = ["unit"]
+writes = []
+when.operation = "snapshot_guards_and_epoch"
+when.int_input = 6
+when.int_limit = 2
+then.ok = false
+then.error_code = "252020"
+then.category = "conflict"
+then.int_output = 252021
+then.int_secondary = 252023
+then.int_tertiary = 252019
+then.bool_output = true
+then.bool_secondary = true
+then.bool_tertiary = true
 
 [approval]
 behavior_ref = "dr2b:0a77994972a4"

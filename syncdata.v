@@ -11,7 +11,7 @@ import syncdata.clock
 import syncdata.merkle
 
 // version matches v.mod.
-pub const version = '0.1.0'
+pub const version = '0.2.0'
 
 // Local stable error codes for root module syncdata (252000..252999).
 pub const err_invalid_config = 252001
@@ -32,6 +32,11 @@ pub const err_domain_mismatch = 252015
 pub const err_conflict_unresolved = 252016
 pub const err_conflict_mode_mismatch = 252017
 pub const err_stale_conflict = 252018
+pub const err_generation_mismatch = 252019
+pub const err_membership_epoch_mismatch = 252020
+pub const err_page_order = 252021
+pub const err_snapshot_incomplete = 252022
+pub const err_digest_mismatch = 252023
 
 // ConflictMode selects how LocalReplica handles concurrent writes to the same key.
 // Zero value .unset fails closed with err_invalid_config.
@@ -249,13 +254,15 @@ pub struct LocalReplica {
 	max_prov_val        int
 	initialized         bool
 mut:
-	domain_owned string
-	vv           clock.VectorClock
-	dvv          clock.DottedVersionVector
-	gc_horizon   clock.VectorClock
-	has_gc       bool
-	entries      []ReplicaEntry
-	provenance   []ConflictProvenance
+	domain_owned         string
+	generation_val       u64
+	membership_epoch_val u64
+	vv                   clock.VectorClock
+	dvv                  clock.DottedVersionVector
+	gc_horizon_val       clock.VectorClock
+	has_gc               bool
+	entries              []ReplicaEntry
+	provenance           []ConflictProvenance
 }
 
 fn lr_find_entry(entries []ReplicaEntry, key []u8) (int, bool) {
@@ -439,27 +446,29 @@ pub fn new_local_replica(id clock.ReplicaId, cfg LocalReplicaConfig) !LocalRepli
 	}
 	domain_owned := clone_string(cfg.domain_tag)
 	return LocalReplica{
-		id_val:              id
-		schema_val:          cfg.schema_version
-		conflict_mode_val:   cfg.conflict_mode
-		tombstone_gc_val:    cfg.tombstone_gc
-		prov_overflow_val:   cfg.provenance_overflow
-		max_keys_val:        cfg.max_keys
-		max_replicas_val:    cfg.max_replicas
-		max_counter_val:     cfg.max_counter
-		max_pending_val:     cfg.max_pending_dots
-		max_siblings_val:    cfg.max_siblings
-		max_key_bytes_val:   cfg.max_key_bytes
-		max_value_bytes_val: cfg.max_value_bytes
-		max_prov_val:        cfg.max_provenance
-		initialized:         true
-		domain_owned:        domain_owned
-		vv:                  vv
-		dvv:                 dvv
-		gc_horizon:          gc_horizon
-		has_gc:              false
-		entries:             []ReplicaEntry{}
-		provenance:          []ConflictProvenance{}
+		id_val:               id
+		schema_val:           cfg.schema_version
+		conflict_mode_val:    cfg.conflict_mode
+		tombstone_gc_val:     cfg.tombstone_gc
+		prov_overflow_val:    cfg.provenance_overflow
+		max_keys_val:         cfg.max_keys
+		max_replicas_val:     cfg.max_replicas
+		max_counter_val:      cfg.max_counter
+		max_pending_val:      cfg.max_pending_dots
+		max_siblings_val:     cfg.max_siblings
+		max_key_bytes_val:    cfg.max_key_bytes
+		max_value_bytes_val:  cfg.max_value_bytes
+		max_prov_val:         cfg.max_provenance
+		initialized:          true
+		domain_owned:         domain_owned
+		generation_val:       1
+		membership_epoch_val: 1
+		vv:                   vv
+		dvv:                  dvv
+		gc_horizon_val:       gc_horizon
+		has_gc:               false
+		entries:              []ReplicaEntry{}
+		provenance:           []ConflictProvenance{}
 	}
 }
 
@@ -486,6 +495,50 @@ pub fn (r &LocalReplica) conflict_mode() ConflictMode {
 // domain_tag returns a borrowed view of r's domain separation tag.
 pub fn (r &LocalReplica) domain_tag() string {
 	return r.domain_owned
+}
+
+// generation returns r's monotonic mutation generation counter (0 if uninitialized).
+pub fn (r &LocalReplica) generation() u64 {
+	if !r.initialized {
+		return 0
+	}
+	return r.generation_val
+}
+
+// membership_epoch returns r's current membership epoch (0 if uninitialized).
+pub fn (r &LocalReplica) membership_epoch() u64 {
+	if !r.initialized {
+		return 0
+	}
+	return r.membership_epoch_val
+}
+
+// advance_membership_epoch advances r's membership epoch strictly monotonically,
+// incrementing r's mutation generation and invalidating stale epochs for
+// epoch-checked gc_tombstones_for_epoch and merge_staged_snapshot calls.
+pub fn (mut r LocalReplica) advance_membership_epoch(epoch u64) ! {
+	if !r.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized local replica')
+	}
+	if epoch <= r.membership_epoch_val {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'membership epoch must strictly increase')
+	}
+	if r.generation_val == max_u64 {
+		return errors.new_literal(err_overflow, .invalid_input, 'replica generation counter exhausted')
+	}
+	r.membership_epoch_val = epoch
+	r.generation_val++
+}
+
+// has_gc_horizon reports whether r has recorded a tombstone GC stability horizon.
+pub fn (r &LocalReplica) has_gc_horizon() bool {
+	return r.initialized && r.has_gc
+}
+
+// gc_horizon returns a borrowed view of r's recorded tombstone GC horizon VectorClock
+// (empty when has_gc_horizon() is false).
+pub fn (r &LocalReplica) gc_horizon() &clock.VectorClock {
+	return &r.gc_horizon_val
 }
 
 // guarantees_global_invariants always returns false: CRDT convergence provides Strong
@@ -532,9 +585,15 @@ pub fn (r &LocalReplica) provenance_at(i int) !&ConflictProvenance {
 }
 
 fn (mut r LocalReplica) write_entry(key []u8, value []u8, ts clock.HybridTimestamp, is_tomb bool) !clock.Dot {
+	if r.generation_val == max_u64 {
+		return errors.new_literal(err_overflow, .invalid_input, 'replica generation counter exhausted')
+	}
 	idx, found := lr_find_entry(r.entries, key)
 	if !found && r.entries.len >= r.max_keys_val {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'local replica max_keys reached')
+	}
+	if r.vv.get(r.id_val) == 0 && r.vv.len() >= r.vv.max_replicas() {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'local replica version vector max_replicas reached')
 	}
 	dot := r.dvv.next_dot(r.id_val) or { return map_clock_err(err) }
 	lr_sync_vv_replica(mut r.vv, &r.dvv, r.id_val)!
@@ -551,6 +610,7 @@ fn (mut r LocalReplica) write_entry(key []u8, value []u8, ts clock.HybridTimesta
 				r.entries[idx].mv.replace_with_single(r.id_val, dot, ts, is_tomb, value)
 			}
 		}
+		r.generation_val++
 		return dot
 	}
 	mut sibs := []MvSibling{len: 1, cap: 1}
@@ -599,6 +659,7 @@ fn (mut r LocalReplica) write_entry(key []u8, value []u8, ts clock.HybridTimesta
 		mv:  mv
 		lww: lww
 	})
+	r.generation_val++
 	return dot
 }
 
@@ -757,6 +818,12 @@ pub fn (mut r LocalReplica) apply_resolution(resolved &ResolvedConflict) ! {
 	if r.provenance.len >= r.max_prov_val && r.prov_overflow_val == .reject_when_full {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'provenance log is full')
 	}
+	if r.generation_val == max_u64 {
+		return errors.new_literal(err_overflow, .invalid_input, 'replica generation counter exhausted')
+	}
+	if r.vv.get(r.id_val) == 0 && r.vv.len() >= r.vv.max_replicas() {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'local replica version vector max_replicas reached')
+	}
 	mut prov_copy := prov.clone()!
 	dot := r.dvv.next_dot(r.id_val) or {
 		prov_copy.destroy()
@@ -785,6 +852,7 @@ pub fn (mut r LocalReplica) apply_resolution(resolved &ResolvedConflict) ! {
 		}
 		r.provenance = next_prov
 	}
+	r.generation_val++
 }
 
 fn lr_merge_mv_siblings(a []MvSibling, a_dvv &clock.DottedVersionVector, b []MvSibling, b_dvv &clock.DottedVersionVector, max_siblings int, max_val_bytes int) ![]MvSibling {
@@ -934,6 +1002,14 @@ pub fn (mut r LocalReplica) merge(remote &LocalReplica) !MergeReport {
 	if r.conflict_mode_val != remote.conflict_mode_val {
 		return errors.new_literal(err_conflict_mode_mismatch, .conflict, 'local replica conflict mode mismatch')
 	}
+	return r.merge_raw_state(remote.id_val, remote.entries, &remote.dvv, &remote.vv, remote.has_gc,
+		&remote.gc_horizon_val)
+}
+
+fn (mut r LocalReplica) merge_raw_state(remote_id clock.ReplicaId, remote_entries []ReplicaEntry, remote_dvv &clock.DottedVersionVector, remote_vv &clock.VectorClock, remote_has_gc bool, remote_gc_horizon &clock.VectorClock) !MergeReport {
+	if r.generation_val == max_u64 {
+		return errors.new_literal(err_overflow, .invalid_input, 'replica generation counter exhausted')
+	}
 	mut ms := &MergeScratch{
 		tmp_dvv: r.dvv.clone() or { return map_clock_err(err) }
 	}
@@ -955,21 +1031,21 @@ pub fn (mut r LocalReplica) merge(remote &LocalReplica) !MergeReport {
 		}
 		unsafe { free(ms) }
 	}
-	ms.tmp_dvv.merge(&remote.dvv) or { return map_clock_err(err) }
+	ms.tmp_dvv.merge(remote_dvv) or { return map_clock_err(err) }
 	ms.tmp_vv = r.vv.clone() or { return map_clock_err(err) }
-	ms.tmp_vv.merge(&remote.vv) or { return map_clock_err(err) }
-	ms.tmp_gc_horizon = r.gc_horizon.clone() or { return map_clock_err(err) }
+	ms.tmp_vv.merge(remote_vv) or { return map_clock_err(err) }
+	ms.tmp_gc_horizon = r.gc_horizon_val.clone() or { return map_clock_err(err) }
 	ms.tmp_has_gc = r.has_gc
-	if remote.has_gc {
-		ms.tmp_gc_horizon.merge(&remote.gc_horizon) or { return map_clock_err(err) }
+	if remote_has_gc {
+		ms.tmp_gc_horizon.merge(remote_gc_horizon) or { return map_clock_err(err) }
 		ms.tmp_has_gc = true
 	}
 	lr_sync_vv_replica(mut ms.tmp_vv, &ms.tmp_dvv, r.id_val)!
-	lr_sync_vv_replica(mut ms.tmp_vv, &ms.tmp_dvv, remote.id_val)!
+	lr_sync_vv_replica(mut ms.tmp_vv, &ms.tmp_dvv, remote_id)!
 	lr_sync_vv_entries(mut ms.tmp_vv, &ms.tmp_dvv, r.entries)!
-	lr_sync_vv_entries(mut ms.tmp_vv, &ms.tmp_dvv, remote.entries)!
+	lr_sync_vv_entries(mut ms.tmp_vv, &ms.tmp_dvv, remote_entries)!
 
-	max_cand := r.entries.len + remote.entries.len
+	max_cand := r.entries.len + remote_entries.len
 	ms.buf = if max_cand > 0 {
 		[]ReplicaEntry{len: max_cand, cap: max_cand}
 	} else {
@@ -978,10 +1054,10 @@ pub fn (mut r LocalReplica) merge(remote &LocalReplica) !MergeReport {
 
 	mut i := 0
 	mut j := 0
-	for i < r.entries.len || j < remote.entries.len {
+	for i < r.entries.len || j < remote_entries.len {
 		mut cmp := 0
-		if i < r.entries.len && j < remote.entries.len {
-			cmp = cmp_bytes(r.entries[i].key, remote.entries[j].key)
+		if i < r.entries.len && j < remote_entries.len {
+			cmp = cmp_bytes(r.entries[i].key, remote_entries[j].key)
 		} else if i < r.entries.len {
 			cmp = -1
 		} else {
@@ -990,7 +1066,7 @@ pub fn (mut r LocalReplica) merge(remote &LocalReplica) !MergeReport {
 		if cmp < 0 {
 			a := &r.entries[i]
 			i++
-			kept := lr_merge_mv_siblings(a.mv.siblings, &r.dvv, []MvSibling{}, &remote.dvv,
+			kept := lr_merge_mv_siblings(a.mv.siblings, &r.dvv, []MvSibling{}, remote_dvv,
 				r.max_siblings_val, r.max_value_bytes_val)!
 			if kept.len == 0 {
 				continue
@@ -1025,9 +1101,9 @@ pub fn (mut r LocalReplica) merge(remote &LocalReplica) !MergeReport {
 			}
 			ms.out_len++
 		} else if cmp > 0 {
-			b := &remote.entries[j]
+			b := &remote_entries[j]
 			j++
-			kept := lr_merge_mv_siblings([]MvSibling{}, &r.dvv, b.mv.siblings, &remote.dvv,
+			kept := lr_merge_mv_siblings([]MvSibling{}, &r.dvv, b.mv.siblings, remote_dvv,
 				r.max_siblings_val, r.max_value_bytes_val)!
 			if kept.len == 0 {
 				continue
@@ -1070,10 +1146,57 @@ pub fn (mut r LocalReplica) merge(remote &LocalReplica) !MergeReport {
 			ms.out_len++
 		} else {
 			a := &r.entries[i]
-			b := &remote.entries[j]
+			b := &remote_entries[j]
 			i++
 			j++
 			if r.conflict_mode_val == .lww_hybrid_clock {
+				// Filter causally superseded/GC'd dots before applying LWW timestamp order
+				// so a stale snapshot cannot resurrect a reclaimed value over a newer concurrent dot.
+				a_has_dot := a.mv.siblings.len > 0
+				b_has_dot := b.mv.siblings.len > 0
+				same_dot := a_has_dot && b_has_dot
+					&& a.mv.siblings[0].dot.equal(b.mv.siblings[0].dot)
+				a_alive := !a_has_dot || same_dot || !remote_dvv.contains(a.mv.siblings[0].dot)
+				b_alive := !b_has_dot || same_dot || !r.dvv.contains(b.mv.siblings[0].dot)
+				if !a_alive && !b_alive {
+					continue
+				}
+				if a_alive && !b_alive {
+					ms.buf[ms.out_len] = lr_clone_one_entry(a)!
+					ms.out_len++
+					continue
+				}
+				if !a_alive && b_alive {
+					if b.key.len > r.max_key_bytes_val {
+						return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'remote key exceeds max_key_bytes')
+					}
+					mut lww := new_lww_register(lr_lww_cfg(r))!
+					lww.merge(&b.lww) or {
+						lww.destroy()
+						return err
+					}
+					mut mv := new_mv_register(lr_mv_cfg(r)) or {
+						lww.destroy()
+						return err
+					}
+					if b.mv.siblings.len > 0 {
+						sb := &b.mv.siblings[0]
+						if !sb.is_tombstone && sb.value.len > r.max_value_bytes_val {
+							lww.destroy()
+							mv.destroy()
+							return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'merged sibling value exceeds max_value_bytes')
+						}
+						mv.replace_with_single(sb.origin, sb.dot, sb.hlc, sb.is_tombstone,
+							sb.value)
+					}
+					ms.buf[ms.out_len] = ReplicaEntry{
+						key: clone_bytes(a.key)
+						mv:  mv
+						lww: lww
+					}
+					ms.out_len++
+					continue
+				}
 				mut lww := a.lww.clone()!
 				lww.merge(&b.lww) or {
 					lww.destroy()
@@ -1102,7 +1225,7 @@ pub fn (mut r LocalReplica) merge(remote &LocalReplica) !MergeReport {
 				}
 				ms.out_len++
 			} else {
-				kept := lr_merge_mv_siblings(a.mv.siblings, &r.dvv, b.mv.siblings, &remote.dvv,
+				kept := lr_merge_mv_siblings(a.mv.siblings, &r.dvv, b.mv.siblings, remote_dvv,
 					r.max_siblings_val, r.max_value_bytes_val)!
 				if kept.len == 0 {
 					continue
@@ -1151,9 +1274,10 @@ pub fn (mut r LocalReplica) merge(remote &LocalReplica) !MergeReport {
 	r.dvv = ms.tmp_dvv
 	r.vv.destroy()
 	r.vv = ms.tmp_vv
-	r.gc_horizon.destroy()
-	r.gc_horizon = ms.tmp_gc_horizon
+	r.gc_horizon_val.destroy()
+	r.gc_horizon_val = ms.tmp_gc_horizon
 	r.has_gc = ms.tmp_has_gc
+	r.generation_val++
 	ms.ok = true
 	return MergeReport{
 		keys_merged:      r.entries.len
@@ -1170,7 +1294,7 @@ pub fn (r &LocalReplica) export_changeset_since(peer_vv &clock.VectorClock) !Cha
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized replica or peer version vector')
 	}
 	if r.has_gc {
-		dom := peer_vv.dominates(&r.gc_horizon) or { return map_clock_err(err) }
+		dom := peer_vv.dominates(&r.gc_horizon_val) or { return map_clock_err(err) }
 		if !dom {
 			return errors.new_literal(err_unsafe_gc_horizon, .conflict, 'peer predates local tombstone gc; full merge or merkle resync required')
 		}
@@ -1251,6 +1375,9 @@ pub fn (mut r LocalReplica) apply_changeset(cs &ChangeSet) !ApplyReport {
 	}
 	if r.conflict_mode_val != cs.conflict_mode() {
 		return errors.new_literal(err_conflict_mode_mismatch, .conflict, 'changeset conflict mode mismatch')
+	}
+	if r.generation_val == max_u64 {
+		return errors.new_literal(err_overflow, .invalid_input, 'replica generation counter exhausted')
 	}
 	for e in cs.entries {
 		if e.key.len == 0 || !e.origin.is_valid() || !e.dot.is_valid() || !e.hlc.is_valid() {
@@ -1494,12 +1621,29 @@ pub fn (mut r LocalReplica) apply_changeset(cs &ChangeSet) !ApplyReport {
 	r.dvv = ms.tmp_dvv
 	r.vv.destroy()
 	r.vv = ms.tmp_vv
+	r.generation_val++
 	ms.ok = true
 	return ApplyReport{
 		entries_applied:  applied
 		entries_ignored:  ignored
 		conflicts_active: lr_count_conflicts(r.entries, r.conflict_mode_val)
 	}
+}
+
+// gc_tombstones_for_epoch validates expected_epoch against r's current membership_epoch
+// (invalidating stale stability horizons after membership changes with
+// err_membership_epoch_mismatch) before running gc_tombstones.
+pub fn (mut r LocalReplica) gc_tombstones_for_epoch(stable_horizon &clock.VectorClock, expected_epoch u64) !GcReport {
+	if !r.initialized || !stable_horizon.is_initialized() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized replica or horizon')
+	}
+	if expected_epoch == 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'expected membership epoch must be non-zero')
+	}
+	if expected_epoch != r.membership_epoch_val {
+		return errors.new_literal(err_membership_epoch_mismatch, .conflict, 'tombstone gc horizon invalidated by membership epoch change')
+	}
+	return r.gc_tombstones(stable_horizon)
 }
 
 // gc_tombstones reclaims tombstones causally dominated by the caller-attested cluster
@@ -1545,7 +1689,10 @@ pub fn (mut r LocalReplica) gc_tombstones(stable_horizon &clock.VectorClock) !Gc
 		}
 	}
 	if reclaimed > 0 {
-		r.gc_horizon.merge(stable_horizon) or { return map_clock_err(err) }
+		if r.generation_val == max_u64 {
+			return errors.new_literal(err_overflow, .invalid_input, 'replica generation counter exhausted')
+		}
+		r.gc_horizon_val.merge(stable_horizon) or { return map_clock_err(err) }
 		r.has_gc = true
 		rem := r.entries.len - reclaimed
 		mut next := if rem > 0 {
@@ -1570,6 +1717,7 @@ pub fn (mut r LocalReplica) gc_tombstones(stable_horizon &clock.VectorClock) !Gc
 			unsafe { r.entries.free() }
 		}
 		r.entries = next
+		r.generation_val++
 	}
 	return GcReport{
 		tombstones_reclaimed: reclaimed
@@ -1672,7 +1820,7 @@ pub fn (mut r LocalReplica) destroy() {
 	}
 	r.vv.destroy()
 	r.dvv.destroy()
-	r.gc_horizon.destroy()
+	r.gc_horizon_val.destroy()
 	unsafe { r.domain_owned.free() }
 	r = LocalReplica{}
 }
@@ -1892,6 +2040,113 @@ pub fn (sr &SharedReplica) key_count() int {
 	n := sr.st.inner.key_count()
 	sr.st.mtx.unlock()
 	return n
+}
+
+// generation returns sr's current monotonic mutation generation under lock.
+pub fn (sr &SharedReplica) generation() u64 {
+	if !sr.is_initialized() {
+		return 0
+	}
+	sr.st.mtx.lock()
+	g := sr.st.inner.generation()
+	sr.st.mtx.unlock()
+	return g
+}
+
+// membership_epoch returns sr's current membership epoch under lock.
+pub fn (sr &SharedReplica) membership_epoch() u64 {
+	if !sr.is_initialized() {
+		return 0
+	}
+	sr.st.mtx.lock()
+	ep := sr.st.inner.membership_epoch()
+	sr.st.mtx.unlock()
+	return ep
+}
+
+// advance_membership_epoch advances sr's membership epoch atomically under lock.
+pub fn (mut sr SharedReplica) advance_membership_epoch(epoch u64) ! {
+	if !sr.is_initialized() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized shared replica')
+	}
+	sr.st.mtx.lock()
+	defer {
+		sr.st.mtx.unlock()
+	}
+	return sr.st.inner.advance_membership_epoch(epoch)
+}
+
+// has_gc_horizon reports under lock whether sr has recorded a GC stability horizon.
+pub fn (sr &SharedReplica) has_gc_horizon() bool {
+	if !sr.is_initialized() {
+		return false
+	}
+	sr.st.mtx.lock()
+	res := sr.st.inner.has_gc_horizon()
+	sr.st.mtx.unlock()
+	return res
+}
+
+// gc_horizon_clone returns an owned clone of sr's recorded tombstone GC horizon under lock.
+pub fn (sr &SharedReplica) gc_horizon_clone() !clock.VectorClock {
+	if !sr.is_initialized() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized shared replica')
+	}
+	sr.st.mtx.lock()
+	defer {
+		sr.st.mtx.unlock()
+	}
+	return sr.st.inner.gc_horizon().clone()
+}
+
+// gc_tombstones_for_epoch runs epoch-checked tombstone GC atomically under lock.
+pub fn (mut sr SharedReplica) gc_tombstones_for_epoch(stable_horizon &clock.VectorClock, expected_epoch u64) !GcReport {
+	if !sr.is_initialized() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized shared replica')
+	}
+	sr.st.mtx.lock()
+	defer {
+		sr.st.mtx.unlock()
+	}
+	return sr.st.inner.gc_tombstones_for_epoch(stable_horizon, expected_epoch)
+}
+
+// snapshot_decode_limits returns SnapshotDecodeLimits matching sr's configured ceilings under lock.
+pub fn (sr &SharedReplica) snapshot_decode_limits(max_page_bytes int) !SnapshotDecodeLimits {
+	if !sr.is_initialized() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized shared replica')
+	}
+	sr.st.mtx.lock()
+	defer {
+		sr.st.mtx.unlock()
+	}
+	return sr.st.inner.snapshot_decode_limits(max_page_bytes)
+}
+
+// pin_snapshot captures an immutable owned PinnedSnapshot under lock so subsequent
+// paginated export proceeds without holding sr's mutex.
+pub fn (sr &SharedReplica) pin_snapshot() !PinnedSnapshot {
+	if !sr.is_initialized() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized shared replica')
+	}
+	sr.st.mtx.lock()
+	defer {
+		sr.st.mtx.unlock()
+	}
+	return sr.st.inner.pin_snapshot()
+}
+
+// merge_staged_snapshot commits a complete staged remote snapshot atomically under lock
+// after verifying expected_local_generation.
+pub fn (mut sr SharedReplica) merge_staged_snapshot(staging &SnapshotStaging, expected_local_generation u64) !MergeReport {
+	if !sr.is_initialized() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized shared replica')
+	}
+	sr.st.mtx.lock()
+	defer {
+		sr.st.mtx.unlock()
+	}
+	return sr.st.inner.merge_staged_snapshot(staging, expected_local_generation)
 }
 
 // destroy releases sr's underlying LocalReplica, mutex, and heap-pinned state idempotently.
