@@ -2,6 +2,7 @@ module syncdata
 
 import base.errors
 import syncdata.clock
+import sync
 
 @[heap]
 struct TestBox[T] {
@@ -1925,4 +1926,1538 @@ fn test_shared_replica_concurrent_snapshot_pin_and_merge_tsan() ! {
 	assert dst_sr.key_count() == 34
 	mut gc_c := dst_sr.gc_horizon_clone()!
 	gc_c.destroy()
+}
+
+fn verify_changeset_bit_exact(a &ChangeSet, b &ChangeSet) ! {
+	sa := a.encoded_size()
+	sb := b.encoded_size()
+	assert sa == sb
+	mut ba := []u8{len: sa, cap: sa}
+	mut bb := []u8{len: sb, cap: sb}
+	defer {
+		unsafe {
+			ba.free()
+			bb.free()
+		}
+	}
+	_ = a.encode_into(mut ba)!
+	_ = b.encode_into(mut bb)!
+	assert bytes_equal(ba, bb)
+}
+
+fn test_delta_interval_buffer_standalone_and_hash_shift() ! {
+	r2 := clock.new_replica_id(2)!
+	r3 := clock.new_replica_id(3)!
+
+	// Invalid / unset configs fail closed.
+	if mut bad := new_delta_interval_buffer(DeltaIntervalConfig{
+		max_peers:       4
+		max_intervals:   8
+		max_key_bytes:   32
+		overflow_policy: .unset
+	}) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if mut bad := new_delta_interval_buffer(DeltaIntervalConfig{
+		max_peers:       0
+		max_intervals:   8
+		max_key_bytes:   32
+		overflow_policy: .evict_oldest
+	}) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// Zero-value DeltaIntervalBuffer / DeltaKeyInterval / PeerDeltaExport fail closed & destroy idempotently.
+	mut zb := DeltaIntervalBuffer{}
+	assert !zb.is_initialized() && zb.head_seq() == 0 && zb.retained_key_count() == 0
+	k0 := [u8(`k`), `0`]
+	defer {
+		unsafe { k0.free() }
+	}
+	if _ := zb.record_key(k0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	zb.destroy()
+	zb.destroy()
+	mut zki := DeltaKeyInterval{}
+	assert !zki.is_valid()
+	if _ := zki.key_at(0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	zki.destroy()
+	zki.destroy()
+	mut zpe := PeerDeltaExport{}
+	assert !zpe.is_valid()
+	zpe.destroy()
+	zpe.destroy()
+
+	// Standalone buffer: backward-shift hash deletion stress across 300 keys, coalescing, compaction + RAM shrink.
+	mut buf := new_delta_interval_buffer(DeltaIntervalConfig{
+		max_peers:       4
+		max_intervals:   32
+		max_key_bytes:   32
+		overflow_policy: .evict_oldest
+	})!
+	defer {
+		buf.destroy()
+	}
+	// Compact with 0 peers must be a no-op (never silently drop history).
+	_ = buf.record_key(k0)!
+	assert buf.compact_acknowledged()! == 0
+	assert buf.retained_key_count() == 1
+
+	buf.register_peer(r2, 0)!
+	buf.register_peer(r3, buf.head_seq())!
+	for i in 0 .. 120 {
+		k := make_snap_key(`h`, i)
+		_ = buf.record_key(k)!
+		unsafe { k.free() }
+	}
+	st := buf.stats()
+	assert st.retained_keys == 32
+	assert st.evicted_count == 89
+	assert st.compacted_through_seq > 0
+
+	// Lagging r2 fails closed with err_interval_expired.
+	if mut ki := buf.export_peer_keys(r2) {
+		ki.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_interval_expired
+		errors.destroy_error(err)
+	}
+	wm2 := buf.peer_watermark(r2)!
+	assert wm2.needs_resync && wm2.pending_keys == 0
+
+	// Reset both peers to compacted_through_seq and verify canonical sorted key export of all 32 retained keys.
+	buf.reset_peer(r2, st.compacted_through_seq)!
+	buf.reset_peer(r3, st.compacted_through_seq)!
+	mut ki2 := buf.export_peer_keys(r2)!
+	defer {
+		ki2.destroy()
+	}
+	assert ki2.is_valid() && ki2.len() == 32 && ki2.exported_seq() == st.head_seq
+	for i in 1 .. ki2.len() {
+		prev_k := ki2.key_at(i - 1)!
+		cur_k := ki2.key_at(i)!
+		assert cmp_bytes(prev_k, cur_k) < 0
+	}
+
+	// Ack both peers through head_seq and compact -> 32 reclaimed, RAM shrinks to peer table only!
+	buf.ack_peer(r2, st.head_seq)!
+	buf.ack_peer(r3, st.head_seq)!
+	assert buf.compact_acknowledged()! == 32
+	st_empty := buf.stats()
+	assert st_empty.retained_keys == 0
+	assert st_empty.approx_ram_bytes == u64(2) * u64(sizeof(DeltaPeerSlot))
+
+	// Regrowth after full shrink + hot-key coalescing + GC barrier precedence (252011 before 252024).
+	for rep_i in 0 .. 50 {
+		kh := make_snap_key(`x`, rep_i % 3)
+		_ = buf.record_key(kh)!
+		unsafe { kh.free() }
+	}
+	assert buf.retained_key_count() == 3
+	// Compact r3 only, leave r2 behind, then record GC barrier -> r2 must see err_unsafe_gc_horizon (252011)!
+	buf.ack_peer(r3, buf.head_seq())!
+	gc_seq := buf.record_gc_barrier()!
+	assert buf.gc_barrier_seq() == gc_seq
+	if mut ki_gc := buf.export_peer_keys(r2) {
+		ki_gc.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_unsafe_gc_horizon
+		errors.destroy_error(err)
+	}
+	buf.unregister_peer(r2)!
+	assert buf.peer_count() == 1
+	buf.destroy()
+	buf.destroy()
+}
+
+fn test_delta_interval_multi_peer_lossy_dup_crossover_and_lww() ! {
+	r1 := clock.new_replica_id(1)!
+	r2 := clock.new_replica_id(2)!
+	r3 := clock.new_replica_id(3)!
+	r4 := clock.new_replica_id(4)!
+	cfg := LocalReplicaConfig{
+		...default_lr_cfg()
+		max_keys: 128
+	}
+	mut a := new_local_replica(r1, cfg)!
+	mut p2_idx := new_local_replica(r2, cfg)!
+	mut p2_vv := new_local_replica(r2, cfg)!
+	mut p2_full := new_local_replica(r2, cfg)!
+	mut p3_idx := new_local_replica(r3, cfg)!
+	mut p3_full := new_local_replica(r3, cfg)!
+	mut ext := new_local_replica(r4, cfg)!
+	defer {
+		a.destroy()
+		p2_idx.destroy()
+		p2_vv.destroy()
+		p2_full.destroy()
+		p3_idx.destroy()
+		p3_full.destroy()
+		ext.destroy()
+	}
+	a.enable_delta_intervals(DeltaIntervalConfig{
+		max_peers:       8
+		max_intervals:   128
+		max_key_bytes:   64
+		overflow_policy: .evict_oldest
+	})!
+	a.register_delta_peer(r2, 0)!
+	a.register_delta_peer(r3, 0)!
+
+	// Seed 40 keys (k10..k49) -> above crossover (40/40 >= 1/16) on initial sync!
+	for i in 10 .. 50 {
+		k := make_snap_key(`k`, i)
+		v := make_snap_val(`v`, i)
+		_ = a.put(k, v, make_ts(u64(100 + i), 0, 1)!)!
+		unsafe {
+			k.free()
+			v.free()
+		}
+	}
+	// Sync p2 (above crossover sequential mut_seq path) and check bit-exact parity!
+	mut exp_init := a.export_changeset_for_peer(r2)!
+	mut exp_init_vv := a.export_changeset_for_peer_since(r2, p2_vv.version_vector())!
+	mut cs_oracle := a.export_changeset_since(p2_idx.version_vector())!
+	verify_changeset_bit_exact(&cs_oracle, exp_init.changeset())!
+	verify_changeset_bit_exact(&cs_oracle, exp_init_vv.changeset())!
+	// Duplicate delivery & duplicate/stale ACKs must be idempotent.
+	_ = p2_idx.apply_changeset(exp_init.changeset())!
+	_ = p2_idx.apply_changeset(exp_init.changeset())!
+	_ = p2_vv.apply_changeset(exp_init_vv.changeset())!
+	_ = p2_full.merge(&a)!
+	a.ack_delta_peer(r2, exp_init.exported_seq())!
+	a.ack_delta_peer(r2, exp_init.exported_seq())!
+	a.ack_delta_peer(r2, 1)! // stale out-of-order ACK ignored monotonically
+	assert a.delta_peer_watermark(r2)!.ack_seq == exp_init.exported_seq()
+	exp_init.destroy()
+	exp_init_vv.destroy()
+	cs_oracle.destroy()
+
+	// Empty delta fast-path (cand_cnt == 0).
+	mut exp_zero := a.export_changeset_for_peer(r2)!
+	assert exp_zero.len() == 0 && exp_zero.from_seq() == exp_zero.exported_seq()
+	exp_zero.destroy()
+
+	// Lossy drop + stale entry_hint test (below crossover: 2 changed keys out of 42):
+	// Update k30 (hint recorded), then insert k00 (shifts k30 index by +1, making k30's hint stale!),
+	// drop first export to p2, create conflict on k15 via merge with ext, resolve k15, then re-export!
+	k30 := make_snap_key(`k`, 30)
+	k00 := make_snap_key(`k`, 0)
+	k15 := make_snap_key(`k`, 15)
+	v_new := make_snap_val(`n`, 1)
+	v_ext := make_snap_val(`e`, 2)
+	defer {
+		unsafe {
+			k30.free()
+			k00.free()
+			k15.free()
+			v_new.free()
+			v_ext.free()
+		}
+	}
+	_ = a.put(k30, v_new, make_ts(300, 0, 1)!)!
+	_ = a.put(k00, v_new, make_ts(301, 0, 1)!)!
+	// Dropped packet (2/41 => 2*16 = 32 < 41 -> TRUE indexed below-crossover path with stale hint on k30!).
+	// Verify bit-exact parity against export_changeset_since BEFORE dropping!
+	mut dropped := a.export_changeset_for_peer(r2)!
+	mut dropped_vv := a.export_changeset_for_peer_since(r2, p2_vv.version_vector())!
+	mut drop_oracle := a.export_changeset_since(p2_idx.version_vector())!
+	assert dropped.len() == 2
+	verify_changeset_bit_exact(&drop_oracle, dropped.changeset())!
+	verify_changeset_bit_exact(&drop_oracle, dropped_vv.changeset())!
+	dropped.destroy()
+	dropped_vv.destroy()
+	drop_oracle.destroy()
+
+	// Concurrent conflict on k15 via merge, then explicit apply_resolution.
+	_ = ext.put(k15, v_ext, make_ts(305, 0, 4)!)!
+	_ = a.merge(&ext)!
+	assert a.has_conflict(k15)
+	mut cf := a.conflict(k15)!
+	mut rc := cf.resolve(ResolutionChoice{
+		strategy:     .choose_branch
+		branch_index: 0
+		resolver:     r1
+		resolved_at:  make_ts(310, 0, 1)!
+		reason:       'delta resolution test'
+	})!
+	a.apply_resolution(&rc)!
+	cf.destroy()
+	rc.destroy()
+
+	// Re-export to p2 (still unacked since init!): covers k00, k15, k30 (3/41 -> 3*16=48 >= 41 sequential crossover).
+	mut exp_p2 := a.export_changeset_for_peer(r2)!
+	mut exp_p2_vv := a.export_changeset_for_peer_since(r2, p2_vv.version_vector())!
+	mut cs_p2_oracle := a.export_changeset_since(p2_idx.version_vector())!
+	verify_changeset_bit_exact(&cs_p2_oracle, exp_p2.changeset())!
+	verify_changeset_bit_exact(&cs_p2_oracle, exp_p2_vv.changeset())!
+	_ = p2_idx.apply_changeset(exp_p2.changeset())!
+	_ = p2_vv.apply_changeset(exp_p2_vv.changeset())!
+	_ = p2_full.merge(&a)!
+	a.ack_delta_peer(r2, exp_p2.exported_seq())!
+	exp_p2.destroy()
+	exp_p2_vv.destroy()
+	cs_p2_oracle.destroy()
+
+	// Lagging p3 still at ack_seq = 0 catches up in one export!
+	mut exp_p3 := a.export_changeset_for_peer(r3)!
+	_ = p3_idx.apply_changeset(exp_p3.changeset())!
+	_ = p3_full.merge(&a)!
+	a.ack_delta_peer(r3, exp_p3.exported_seq())!
+	exp_p3.destroy()
+
+	// Verify bit-exact Merkle root parity across all peers and full-merge oracles!
+	mut mt_a := a.build_merkle_tree()!
+	mut mt_p2i := p2_idx.build_merkle_tree()!
+	mut mt_p2v := p2_vv.build_merkle_tree()!
+	mut mt_p2f := p2_full.build_merkle_tree()!
+	mut mt_p3i := p3_idx.build_merkle_tree()!
+	mut mt_p3f := p3_full.build_merkle_tree()!
+	defer {
+		mt_a.destroy()
+		mt_p2i.destroy()
+		mt_p2v.destroy()
+		mt_p2f.destroy()
+		mt_p3i.destroy()
+		mt_p3f.destroy()
+	}
+	assert mt_a.root()!.equal(mt_p2i.root()!)
+	assert mt_a.root()!.equal(mt_p2v.root()!)
+	assert mt_a.root()!.equal(mt_p2f.root()!)
+	assert mt_a.root()!.equal(mt_p3i.root()!)
+	assert mt_a.root()!.equal(mt_p3f.root()!)
+
+	// LWW mode: losing LWW write must NOT corrupt ack_min_self_counter or emit spurious entries!
+	lww_cfg := LocalReplicaConfig{
+		...cfg
+		conflict_mode: .lww_hybrid_clock
+	}
+	mut la := new_local_replica(r1, lww_cfg)!
+	mut lb := new_local_replica(r2, lww_cfg)!
+	defer {
+		la.destroy()
+		lb.destroy()
+	}
+	la.enable_delta_intervals(DeltaIntervalConfig{
+		max_peers:       4
+		max_intervals:   64
+		max_key_bytes:   64
+		overflow_policy: .evict_oldest
+	})!
+	la.register_delta_peer(r2, 0)!
+	_ = la.put(k30, v_new, make_ts(500, 0, 1)!)!
+	mut l_exp1 := la.export_changeset_for_peer(r2)!
+	_ = lb.apply_changeset(l_exp1.changeset())!
+	seq_before_loser := l_exp1.exported_seq()
+	l_exp1.destroy()
+	// Losing LWW write (older ts 100 < 500) advances r1 dot counter without advancing head_seq.
+	_ = la.put(k30, v_ext, make_ts(100, 0, 1)!)!
+	la.ack_delta_peer(r2, seq_before_loser)!
+	// Subsequent export_changeset_for_peer_since with lb.vv must succeed (NOT false-positive regression)!
+	mut l_exp2 := la.export_changeset_for_peer_since(r2, lb.version_vector())!
+	assert l_exp2.len() == 0
+	l_exp2.destroy()
+}
+
+fn test_delta_interval_gc_horizon_transitive_and_snapshot_recovery() ! {
+	r1 := clock.new_replica_id(1)!
+	r2 := clock.new_replica_id(2)!
+	r3 := clock.new_replica_id(3)!
+	cfg := default_lr_cfg()
+
+	mut a := new_local_replica(r1, cfg)!
+	mut caught_up := new_local_replica(r2, cfg)!
+	mut offline := new_local_replica(r3, cfg)!
+	mut offline_oracle := new_local_replica(r3, cfg)!
+	defer {
+		a.destroy()
+		caught_up.destroy()
+		offline.destroy()
+		offline_oracle.destroy()
+	}
+	a.enable_delta_intervals(DeltaIntervalConfig{
+		max_peers:       8
+		max_intervals:   64
+		max_key_bytes:   64
+		overflow_policy: .evict_oldest
+	})!
+	a.register_delta_peer(r2, 0)!
+	a.register_delta_peer(r3, 0)!
+
+	kd := [u8(`k`), `d`]
+	kl := [u8(`k`), `l`]
+	kc := [u8(`k`), `c`]
+	v1 := [u8(`v`), `1`]
+	v2 := [u8(`v`), `2`]
+	v3 := [u8(`v`), `3`]
+	defer {
+		unsafe {
+			kd.free()
+			kl.free()
+			kc.free()
+			v1.free()
+			v2.free()
+			v3.free()
+		}
+	}
+	_ = a.put(kd, v1, make_ts(100, 0, 1)!)!
+	// Both peers sync kd and ack.
+	mut e2 := a.export_changeset_for_peer(r2)!
+	mut e3 := a.export_changeset_for_peer(r3)!
+	_ = caught_up.apply_changeset(e2.changeset())!
+	_ = offline.apply_changeset(e3.changeset())!
+	_ = offline_oracle.merge(&a)!
+	a.ack_delta_peer(r2, e2.exported_seq())!
+	a.ack_delta_peer(r3, e3.exported_seq())!
+	e2.destroy()
+	e3.destroy()
+
+	// Offline disconnects; A deletes kd, caught_up receives delete, A runs gc_tombstones.
+	_ = a.delete(kd, make_ts(200, 0, 1)!)!
+	mut e2_del := a.export_changeset_for_peer(r2)!
+	_ = caught_up.apply_changeset(e2_del.changeset())!
+	a.ack_delta_peer(r2, e2_del.exported_seq())!
+	e2_del.destroy()
+	_ = a.gc_tombstones(caught_up.version_vector())!
+	_ = a.put(kl, v2, make_ts(300, 0, 1)!)!
+
+	// Offline predates gc_horizon -> BOTH peer delta export methods fail closed with 252011!
+	if mut bad := a.export_changeset_for_peer(r3) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_unsafe_gc_horizon
+		errors.destroy_error(err)
+	}
+	if mut bad := a.export_changeset_for_peer_since(r3, offline.version_vector()) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_unsafe_gc_horizon
+		errors.destroy_error(err)
+	}
+
+	// Caught_up dominates gc_horizon, yet direct GC physically removed kd (removal_barrier_seq),
+	// so _since fails closed with err_interval_expired (252024) rather than risking unrepresented
+	// removal divergence; once resynced via snapshot/merge + reset_delta_peer_with_vv, plain and
+	// VV-filtered delta exports resume cleanly!
+	if mut bad_c := a.export_changeset_for_peer_since(r2, caught_up.version_vector()) {
+		bad_c.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_interval_expired
+		errors.destroy_error(err)
+	}
+	_ = caught_up.merge(&a)!
+	a.reset_delta_peer_with_vv(r2, a.delta_interval_stats()!.head_seq, caught_up.version_vector())!
+	mut e2_plain := a.export_changeset_for_peer(r2)!
+	assert e2_plain.len() == 0
+	e2_plain.destroy()
+
+	// Offline recovers via PinnedSnapshot while A writes kc concurrently during page export!
+	mut snap := a.pin_snapshot()!
+	defer {
+		snap.destroy()
+	}
+	snap_seq := snap.delta_seq()
+	assert snap_seq > 0
+	_ = a.put(kc, v3, make_ts(400, 0, 1)!)! // concurrent write after pin!
+
+	mut stg := new_snapshot_staging(offline.snapshot_decode_limits(4096)!)!
+	defer {
+		stg.destroy()
+	}
+	mut cur := u64(0)
+	for {
+		mut pg := snap.export_page(cur, PageLimits{ max_records: 4, max_bytes: 4096 })!
+		stg.stage_page(&pg)!
+		done := pg.is_last()
+		cur = pg.next_cursor()
+		pg.destroy()
+		if done {
+			break
+		}
+	}
+	_ = offline.merge_staged_snapshot(&stg, offline.generation())!
+	// Reset offline to snap.delta_seq() -> next delta export delivers kc with zero gap!
+	a.reset_delta_peer(r3, snap_seq)!
+	mut e3_tail := a.export_changeset_for_peer(r3)!
+	assert e3_tail.len() == 1
+	_ = offline.apply_changeset(e3_tail.changeset())!
+	a.ack_delta_peer(r3, e3_tail.exported_seq())!
+	e3_tail.destroy()
+
+	_ = offline_oracle.merge(&a)!
+	mut mt_off := offline.build_merkle_tree()!
+	mut mt_ora := offline_oracle.build_merkle_tree()!
+	defer {
+		mt_off.destroy()
+		mt_ora.destroy()
+	}
+	assert mt_off.root()!.equal(mt_ora.root()!)
+	mut dst := []u8{len: 32, cap: 32}
+	defer {
+		unsafe { dst.free() }
+	}
+	_, f_kd := offline.get_value_copy_into(kd, mut dst)!
+	n_kc, f_kc := offline.get_value_copy_into(kc, mut dst)!
+	assert !f_kd && f_kc && bytes_equal(dst[..n_kc], v3)
+
+	// Transitive GC via merge: B deletes+GCs k_tr, A merges B -> lagging peer on A fails closed 252011!
+	mut ta := new_local_replica(r1, cfg)!
+	mut tb := new_local_replica(r2, cfg)!
+	mut tp := new_local_replica(r3, cfg)!
+	defer {
+		ta.destroy()
+		tb.destroy()
+		tp.destroy()
+	}
+	ta.enable_delta_intervals(DeltaIntervalConfig{
+		max_peers:       4
+		max_intervals:   32
+		max_key_bytes:   64
+		overflow_policy: .evict_oldest
+	})!
+	ta.register_delta_peer(r3, 0)!
+	_ = ta.put(kd, v1, make_ts(100, 0, 1)!)!
+	_ = tb.merge(&ta)!
+	mut etp := ta.export_changeset_for_peer(r3)!
+	_ = tp.apply_changeset(etp.changeset())!
+	ta.ack_delta_peer(r3, etp.exported_seq())!
+	etp.destroy()
+	_ = tb.delete(kd, make_ts(200, 0, 2)!)!
+	_ = tb.gc_tombstones(tb.version_vector())!
+	_ = ta.merge(&tb)! // kd dropped transitively & gc_horizon merged!
+	if mut bad_tr := ta.export_changeset_for_peer(r3) {
+		bad_tr.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_unsafe_gc_horizon
+		errors.destroy_error(err)
+	}
+}
+
+fn test_delta_interval_bounds_atomicity_and_restarts() ! {
+	r1 := clock.new_replica_id(1)!
+	r2 := clock.new_replica_id(2)!
+	cfg := default_lr_cfg()
+
+	mut a := new_local_replica(r1, cfg)!
+	mut b := new_local_replica(r2, cfg)!
+	defer {
+		a.destroy()
+		b.destroy()
+	}
+
+	// Operations before enable_delta_intervals fail closed with 252026.
+	assert !a.has_delta_intervals()
+	if _ := a.delta_interval_stats() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_delta_tracking_disabled
+		errors.destroy_error(err)
+	}
+	if _ := a.register_delta_peer(r2, 0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_delta_tracking_disabled
+		errors.destroy_error(err)
+	}
+
+	// max_key_bytes < replica max_key_bytes rejected.
+	if _ := a.enable_delta_intervals(DeltaIntervalConfig{
+		max_peers:       4
+		max_intervals:   2
+		max_key_bytes:   8
+		overflow_policy: .reject_when_full
+	}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// Enable with .reject_when_full, max_intervals = 2.
+	a.enable_delta_intervals(DeltaIntervalConfig{
+		max_peers:       2
+		max_intervals:   2
+		max_key_bytes:   64
+		overflow_policy: .reject_when_full
+	})!
+	// Double enable fails closed.
+	if _ := a.enable_delta_intervals(DeltaIntervalConfig{
+		max_peers:       2
+		max_intervals:   2
+		max_key_bytes:   64
+		overflow_policy: .reject_when_full
+	}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	// Self-registration rejected with err_replica_mismatch (252014).
+	if _ := a.register_delta_peer(r1, 0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_replica_mismatch
+		errors.destroy_error(err)
+	}
+	// Unregistered peer fails closed with 252025.
+	if mut bad := a.export_changeset_for_peer(r2) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_peer_not_found
+		errors.destroy_error(err)
+	}
+
+	k1 := [u8(`k`), `1`]
+	k2 := [u8(`k`), `2`]
+	k3 := [u8(`k`), `3`]
+	v1 := [u8(`v`), `1`]
+	v2 := [u8(`v`), `2`]
+	defer {
+		unsafe {
+			k1.free()
+			k2.free()
+			k3.free()
+			v1.free()
+			v2.free()
+		}
+	}
+	a.register_delta_peer(r2, 0)!
+	_ = a.put(k1, v1, make_ts(100, 0, 1)!)!
+	_ = a.put(k2, v1, make_ts(101, 0, 1)!)!
+	// Overwriting existing k1 coalesces and SUCCEEDS even at max_intervals = 2!
+	_ = a.put(k1, v2, make_ts(102, 0, 1)!)!
+	assert a.delta_interval_stats()!.retained_keys == 2
+
+	// Inserting 3rd distinct key k3 fails atomically under .reject_when_full!
+	gen_before := a.generation()
+	vv_before := a.version_vector().get(r1)
+	if _ := a.put(k3, v1, make_ts(103, 0, 1)!) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert a.generation() == gen_before && a.key_count() == 2
+	assert a.version_vector().get(r1) == vv_before
+
+	// Merge adding k3 also fails atomically under .reject_when_full!
+	_ = b.put(k3, v1, make_ts(104, 0, 2)!)!
+	if _ := a.merge(&b) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert a.generation() == gen_before && a.key_count() == 2
+
+	// Silent peer restart detection: r2 syncs and acks head_seq, then crashes and passes empty vv!
+	mut exp_ok := a.export_changeset_for_peer(r2)!
+	_ = b.apply_changeset(exp_ok.changeset())!
+	a.ack_delta_peer(r2, exp_ok.exported_seq())!
+	exp_ok.destroy()
+	mut restarted_empty_vv := new_version_vector(clock.VectorClockConfig{
+		max_replicas: 8
+		max_counter:  1000
+	})!
+	defer {
+		restarted_empty_vv.destroy()
+	}
+	if mut bad_reg := a.export_changeset_for_peer_since(r2, &restarted_empty_vv) {
+		bad_reg.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_interval_expired
+		errors.destroy_error(err)
+	}
+
+	// Explicit cold restart (reset_delta_peer to 0) works before compaction, fails closed after compaction!
+	a.reset_delta_peer(r2, 0)!
+	mut exp_cold := a.export_changeset_for_peer(r2)!
+	assert exp_cold.len() == 2
+	a.ack_delta_peer(r2, exp_cold.exported_seq())!
+	exp_cold.destroy()
+	assert a.compact_delta_intervals()! == 2
+	a.reset_delta_peer(r2, 0)!
+	if mut bad_exp := a.export_changeset_for_peer(r2) {
+		bad_exp.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_interval_expired
+		errors.destroy_error(err)
+	}
+
+	// Mid-life enable_delta_intervals on post-GC replica sets gc_barrier_seq = 1!
+	mut pgc := new_local_replica(r1, cfg)!
+	defer {
+		pgc.destroy()
+	}
+	_ = pgc.put(k1, v1, make_ts(100, 0, 1)!)!
+	_ = pgc.delete(k1, make_ts(200, 0, 1)!)!
+	_ = pgc.gc_tombstones(pgc.version_vector())!
+	pgc.enable_delta_intervals(DeltaIntervalConfig{
+		max_peers:       4
+		max_intervals:   8
+		max_key_bytes:   64
+		overflow_policy: .evict_oldest
+	})!
+	pgc.register_delta_peer(r2, 0)!
+	if mut bad_pgc := pgc.export_changeset_for_peer(r2) {
+		bad_pgc.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_unsafe_gc_horizon
+		errors.destroy_error(err)
+	}
+}
+
+@[heap]
+struct TsanDeltaCounters {
+mut:
+	mtx         &sync.Mutex = unsafe { nil }
+	sync_ok     int
+	errors_seen int
+}
+
+fn (mut c TsanDeltaCounters) inc_ok() {
+	c.mtx.lock()
+	c.sync_ok++
+	c.mtx.unlock()
+}
+
+fn (mut c TsanDeltaCounters) inc_err() {
+	c.mtx.lock()
+	c.errors_seen++
+	c.mtx.unlock()
+}
+
+fn shared_delta_writer_checked(sr_in SharedReplica, worker_id u64, count int, mut ctr TsanDeltaCounters) {
+	mut sr := sr_in
+	for i in 0 .. count {
+		k := make_snap_key(u8(`d` + int(worker_id % 3)), (int(worker_id) * 17 + i) % 24)
+		v := make_snap_val(`z`, i)
+		ts := make_ts(u64(2000 + int(worker_id) * 100 + i), 0, worker_id) or {
+			errors.destroy_error(err)
+			ctr.inc_err()
+			unsafe {
+				k.free()
+				v.free()
+			}
+			return
+		}
+		if _ := sr.put(k, v, ts) {
+			ctr.inc_ok()
+		} else {
+			errors.destroy_error(err)
+			ctr.inc_err()
+		}
+		unsafe {
+			k.free()
+			v.free()
+		}
+	}
+}
+
+fn shared_delta_peer_syncer_checked(sr_in SharedReplica, peer_sr_in SharedReplica, peer_id_u64 u64, rounds int, mut ctr TsanDeltaCounters) {
+	mut sr := sr_in
+	mut local_peer := peer_sr_in
+	peer := clock.new_replica_id(peer_id_u64) or {
+		errors.destroy_error(err)
+		ctr.inc_err()
+		return
+	}
+	for r in 0 .. rounds {
+		_ = sr.has_delta_intervals()
+		if _ := sr.delta_interval_stats() {
+		} else {
+			errors.destroy_error(err)
+			ctr.inc_err()
+		}
+		if _ := sr.delta_peer_watermark(peer) {
+		} else {
+			errors.destroy_error(err)
+			ctr.inc_err()
+		}
+		if r % 2 == 0 {
+			if mut pe := sr.export_changeset_for_peer(peer) {
+				if _ := local_peer.apply_peer_delta(&pe) {
+					if mut lvv := local_peer.version_vector_clone() {
+						if _ := sr.ack_delta_peer_with_vv(peer, pe.exported_seq(), pe.peer_incarnation(),
+							&lvv)
+						{
+							ctr.inc_ok()
+						} else {
+							errors.destroy_error(err)
+							ctr.inc_err()
+						}
+						lvv.destroy()
+					} else {
+						errors.destroy_error(err)
+						ctr.inc_err()
+					}
+				} else {
+					errors.destroy_error(err)
+					ctr.inc_err()
+				}
+				pe.destroy()
+			} else {
+				errors.destroy_error(err)
+				ctr.inc_err()
+			}
+		} else {
+			if mut lvv_pre := local_peer.version_vector_clone() {
+				if mut pe := sr.export_changeset_for_peer_since(peer, &lvv_pre) {
+					if _ := local_peer.apply_peer_delta(&pe) {
+						if mut lvv := local_peer.version_vector_clone() {
+							if _ := sr.ack_delta_peer_with_vv(peer, pe.exported_seq(),
+								pe.peer_incarnation(), &lvv)
+							{
+								ctr.inc_ok()
+							} else {
+								errors.destroy_error(err)
+								ctr.inc_err()
+							}
+							lvv.destroy()
+						} else {
+							errors.destroy_error(err)
+							ctr.inc_err()
+						}
+					} else {
+						errors.destroy_error(err)
+						ctr.inc_err()
+					}
+					pe.destroy()
+				} else {
+					errors.destroy_error(err)
+					ctr.inc_err()
+				}
+				lvv_pre.destroy()
+			} else {
+				errors.destroy_error(err)
+				ctr.inc_err()
+			}
+		}
+		if r % 3 == 0 {
+			if _ := sr.compact_delta_intervals() {
+			} else {
+				errors.destroy_error(err)
+				ctr.inc_err()
+			}
+		}
+		if r == rounds / 2 {
+			if mut snap := sr.pin_snapshot() {
+				_ = snap.delta_seq()
+				snap.destroy()
+			} else {
+				errors.destroy_error(err)
+				ctr.inc_err()
+			}
+		}
+	}
+}
+
+fn test_shared_replica_delta_intervals_concurrent_tsan() ! {
+	r1 := clock.new_replica_id(1)!
+	r2 := clock.new_replica_id(2)!
+	r3 := clock.new_replica_id(3)!
+	cfg := LocalReplicaConfig{
+		schema_version:      1
+		domain_tag:          'tsan.delta.v1'
+		conflict_mode:       .multi_value_explicit
+		tombstone_gc:        .gc_after_causal_stability
+		provenance_overflow: .reject_when_full
+		max_keys:            128
+		max_replicas:        8
+		max_counter:         10_000
+		max_pending_dots:    64
+		max_siblings:        8
+		max_key_bytes:       64
+		max_value_bytes:     128
+		max_provenance:      16
+	}
+	mut sr := new_shared_replica(r1, cfg)!
+	mut p2_sr := new_shared_replica(r2, cfg)!
+	mut p3_sr := new_shared_replica(r3, cfg)!
+	mut verify_sr := new_shared_replica(r3, cfg)!
+	defer {
+		sr.destroy()
+		p2_sr.destroy()
+		p3_sr.destroy()
+		verify_sr.destroy()
+	}
+	sr.enable_delta_intervals(DeltaIntervalConfig{
+		max_peers:       8
+		max_intervals:   128
+		max_key_bytes:   64
+		overflow_policy: .evict_oldest
+	})!
+	sr.register_delta_peer(r2, 0)!
+	sr.register_delta_peer(r3, 0)!
+
+	mut ctr := &TsanDeltaCounters{
+		mtx: sync.new_mutex()
+	}
+	defer {
+		ctr.mtx.destroy()
+		unsafe {
+			free(ctr.mtx)
+			free(ctr)
+		}
+	}
+
+	mut threads := []thread{len: 5, cap: 5}
+	defer {
+		unsafe { threads.free() }
+	}
+	threads[0] = spawn shared_delta_writer_checked(sr, 1, 20, mut ctr)
+	threads[1] = spawn shared_delta_writer_checked(sr, 4, 20, mut ctr)
+	threads[2] = spawn shared_delta_peer_syncer_checked(sr, p2_sr, 2, 12, mut ctr)
+	threads[3] = spawn shared_delta_peer_syncer_checked(sr, p3_sr, 3, 12, mut ctr)
+	threads[4] = spawn shared_delta_writer_checked(sr, 5, 15, mut ctr)
+	threads.wait()
+
+	assert ctr.errors_seen == 0
+	assert ctr.sync_ok == 20 + 20 + 15 + 12 + 12
+	st := sr.delta_interval_stats()!
+	assert st.head_seq > 0 && st.peer_count == 2
+
+	// Pure-delta final drain on p2_sr (which received live concurrent deltas — NO snapshot!)
+	// proves the concurrent delta deliveries themselves converge bit-for-bit with sr!
+	mut p2_vv := p2_sr.version_vector_clone()!
+	defer {
+		p2_vv.destroy()
+	}
+	mut pe_r2 := sr.export_changeset_for_peer_since(r2, &p2_vv)!
+	defer {
+		pe_r2.destroy()
+	}
+	_ = p2_sr.apply_peer_delta(&pe_r2)!
+	mut p2_vv2 := p2_sr.version_vector_clone()!
+	defer {
+		p2_vv2.destroy()
+	}
+	sr.ack_delta_peer_with_vv(r2, pe_r2.exported_seq(), pe_r2.peer_incarnation(), &p2_vv2)!
+
+	// Also verify snapshot + reset_delta_peer_with_vv + post-pin delta tail into verify_sr!
+	mut snap := sr.pin_snapshot()!
+	defer {
+		snap.destroy()
+	}
+	mut stg := new_snapshot_staging(verify_sr.snapshot_decode_limits(4096)!)!
+	defer {
+		stg.destroy()
+	}
+	mut cur := u64(0)
+	for {
+		mut pg := snap.export_page(cur, PageLimits{ max_records: 8, max_bytes: 4096 })!
+		stg.stage_page(&pg)!
+		done := pg.is_last()
+		cur = pg.next_cursor()
+		pg.destroy()
+		if done {
+			break
+		}
+	}
+	_ = verify_sr.merge_staged_snapshot(&stg, verify_sr.generation())!
+	sr.reset_delta_peer_with_vv(r3, snap.delta_seq(), snap.version_vector())!
+	kf := [u8(`f`), `i`, `n`]
+	vf := [u8(`o`), `k`]
+	defer {
+		unsafe {
+			kf.free()
+			vf.free()
+		}
+	}
+	_ = sr.put(kf, vf, make_ts(9999, 0, 1)!)!
+	mut pe_fin := sr.export_changeset_for_peer(r3)!
+	defer {
+		pe_fin.destroy()
+	}
+	_ = verify_sr.apply_peer_delta(&pe_fin)!
+	mut pe_r2_fin := sr.export_changeset_for_peer(r2)!
+	defer {
+		pe_r2_fin.destroy()
+	}
+	_ = p2_sr.apply_peer_delta(&pe_r2_fin)!
+
+	mut mt1 := sr.build_merkle_tree()!
+	mut mt2 := verify_sr.build_merkle_tree()!
+	mut mt_r2 := p2_sr.build_merkle_tree()!
+	defer {
+		mt1.destroy()
+		mt2.destroy()
+		mt_r2.destroy()
+	}
+	assert mt1.root()!.equal(mt2.root()!)
+	assert mt1.root()!.equal(mt_r2.root()!)
+	sr.unregister_delta_peer(r3)!
+	assert sr.delta_interval_stats()!.peer_count == 1
+}
+
+// Explicit deterministic regression proofs for ADV-01 through ADV-07.
+fn test_delta_interval_adv_counterexamples_01_to_07() ! {
+	r_a := clock.new_replica_id(1)!
+	r_b := clock.new_replica_id(2)!
+	r_c := clock.new_replica_id(3)!
+	r_r := clock.new_replica_id(4)!
+	mv_cfg := LocalReplicaConfig{
+		...default_lr_cfg()
+		max_keys: 64
+	}
+	lww_cfg := LocalReplicaConfig{
+		...mv_cfg
+		conflict_mode: .lww_hybrid_clock
+	}
+	dcfg := DeltaIntervalConfig{
+		max_peers:       8
+		max_intervals:   64
+		max_key_bytes:   64
+		overflow_policy: .evict_oldest
+	}
+	kx := [u8(`x`), `1`]
+	ky := [u8(`y`), `1`]
+	kk := [u8(`k`), `1`]
+	vx := [u8(`v`), `x`]
+	vy := [u8(`v`), `y`]
+	vc := [u8(`v`), `c`]
+	mut dst := []u8{len: 32, cap: 32}
+	defer {
+		unsafe {
+			kx.free()
+			ky.free()
+			kk.free()
+			vx.free()
+			vy.free()
+			vc.free()
+			dst.free()
+		}
+	}
+
+	// ADV-01: Delayed historical ACK (seq=1 < head=2) + silent peer restart empty.
+	// Path A (plain ack_delta_peer): _since falls back to complete peer_vv scan -> delivers BOTH x and y!
+	mut a1 := new_local_replica(r_a, mv_cfg)!
+	mut b1 := new_local_replica(r_b, mv_cfg)!
+	mut b1_restarted := new_local_replica(r_b, mv_cfg)!
+	defer {
+		a1.destroy()
+		b1.destroy()
+		b1_restarted.destroy()
+	}
+	a1.enable_delta_intervals(dcfg)!
+	a1.register_delta_peer(r_b, 0)!
+	_ = a1.put(kx, vx, make_ts(100, 0, 1)!)!
+	mut exp1 := a1.export_changeset_for_peer(r_b)!
+	_ = b1.apply_peer_delta(&exp1)!
+	exp1_seq := exp1.exported_seq()
+	exp1_inc := exp1.peer_incarnation()
+	exp1.destroy()
+	_ = a1.put(ky, vy, make_ts(101, 0, 1)!)! // head advances to 2 before ACK 1 arrives!
+	a1.ack_delta_peer(r_b, exp1_seq)! // delayed plain ACK 1
+	mut exp1_rec := a1.export_changeset_for_peer_since(r_b, b1_restarted.version_vector())!
+	assert exp1_rec.len() == 2 // BOTH x and y recovered!
+	_ = b1_restarted.apply_peer_delta(&exp1_rec)!
+	exp1_rec.destroy()
+	nx1, fx1 := b1_restarted.get_value_copy_into(kx, mut dst)!
+	assert fx1 && bytes_equal(dst[..nx1], vx)
+	// Path B (ack_delta_peer_with_vv): exact causal frontier catches silent restart -> fails closed 252024!
+	a1.ack_delta_peer_with_vv(r_b, exp1_seq, exp1_inc, b1.version_vector())!
+	mut b1_empty := new_local_replica(r_b, mv_cfg)!
+	defer {
+		b1_empty.destroy()
+	}
+	if mut bad1 := a1.export_changeset_for_peer_since(r_b, b1_empty.version_vector()) {
+		bad1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_interval_expired
+		errors.destroy_error(err)
+	}
+
+	// ADV-02: Relayed write C:1 (0 local writes on A) + silent restart empty OR partial rollback of C:1 -> 252024!
+	mut a2 := new_local_replica(r_a, mv_cfg)!
+	mut b2 := new_local_replica(r_b, mv_cfg)!
+	mut c2 := new_local_replica(r_c, mv_cfg)!
+	mut b2_empty := new_local_replica(r_b, mv_cfg)!
+	defer {
+		a2.destroy()
+		b2.destroy()
+		c2.destroy()
+		b2_empty.destroy()
+	}
+	_ = c2.put(kx, vx, make_ts(100, 0, 3)!)!
+	a2.enable_delta_intervals(dcfg)!
+	a2.register_delta_peer(r_b, 0)!
+	_ = a2.merge(&c2)!
+	assert a2.version_vector().get(r_a) == 0 && a2.version_vector().get(r_c) == 1
+	mut exp2 := a2.export_changeset_for_peer(r_b)!
+	_ = b2.apply_peer_delta(&exp2)!
+	a2.ack_delta_peer(r_b, exp2.exported_seq())!
+	exp2.destroy()
+	if mut bad2 := a2.export_changeset_for_peer_since(r_b, b2_empty.version_vector()) {
+		bad2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_interval_expired
+		errors.destroy_error(err)
+	}
+	// Even if A also has local write A:1 and B partially rolls back only C:1 (keeping A:1), must fail closed!
+	_ = a2.put(ky, vy, make_ts(101, 0, 1)!)!
+	mut exp2b := a2.export_changeset_for_peer(r_b)!
+	_ = b2.apply_peer_delta(&exp2b)!
+	a2.ack_delta_peer(r_b, exp2b.exported_seq())!
+	exp2b.destroy()
+	mut partial_vv := new_version_vector(clock.VectorClockConfig{ max_replicas: 8, max_counter: 1000 })!
+	defer {
+		partial_vv.destroy()
+	}
+	partial_vv.observe(clock.new_dot(r_a, 1)!)!
+	if mut bad2p := a2.export_changeset_for_peer_since(r_b, &partial_vv) {
+		bad2p.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_interval_expired
+		errors.destroy_error(err)
+	}
+
+	// ADV-03: Delayed pre-restart delta (1,2] rejected by apply_peer_delta (252024) AND stale ACK
+	// rejected by incarnation fencing (252019), leaving restarted B clean for full recovery (0,2]!
+	mut a3 := new_local_replica(r_a, mv_cfg)!
+	mut b3 := new_local_replica(r_b, mv_cfg)!
+	mut b3_restarted := new_local_replica(r_b, mv_cfg)!
+	defer {
+		a3.destroy()
+		b3.destroy()
+		b3_restarted.destroy()
+	}
+	a3.enable_delta_intervals(dcfg)!
+	a3.register_delta_peer(r_b, 0)!
+	_ = a3.put(kx, vx, make_ts(100, 0, 1)!)!
+	mut e3_1 := a3.export_changeset_for_peer(r_b)!
+	_ = b3.apply_peer_delta(&e3_1)!
+	a3.ack_delta_peer_with_vv(r_b, e3_1.exported_seq(), e3_1.peer_incarnation(), b3.version_vector())!
+	old_inc := e3_1.peer_incarnation()
+	e3_1.destroy()
+	_ = a3.put(ky, vy, make_ts(101, 0, 1)!)!
+	mut delayed_12 := a3.export_changeset_for_peer(r_b)!
+	defer {
+		delayed_12.destroy()
+	}
+	assert delayed_12.from_seq() == 1 && delayed_12.has_base_frontier()
+	// B restarts empty; A resets peer (incarnation advances 1 -> 2).
+	a3.reset_delta_peer(r_b, 0)!
+	assert a3.delta_peer_watermark(r_b)!.incarnation == old_inc + 1
+	// Delayed ACK from incarnation 1 is rejected with err_generation_mismatch (252019)!
+	if _ := a3.ack_delta_peer_with_vv(r_b, 2, old_inc, b3.version_vector()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_generation_mismatch
+		errors.destroy_error(err)
+	}
+	assert a3.delta_peer_watermark(r_b)!.ack_seq == 0
+	// Delayed packet (1,2] arrives at restarted empty B -> rejected with err_interval_expired (252024)!
+	if _ := b3_restarted.apply_peer_delta(&delayed_12) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_interval_expired
+		errors.destroy_error(err)
+	}
+	assert b3_restarted.key_count() == 0 && b3_restarted.version_vector().get(r_a) == 0
+	// Recovery export (0,2] restores BOTH x and y!
+	mut e3_rec := a3.export_changeset_for_peer(r_b)!
+	defer {
+		e3_rec.destroy()
+	}
+	_ = b3_restarted.apply_peer_delta(&e3_rec)!
+	assert b3_restarted.key_count() == 2
+
+	// ADV-04: MV sibling-set reduction ({R:1 tomb, C:1 live} -> {C:1 live} after R GCs) emitted even
+	// though P.vv already dominates C:1 (tested on indexed path with N=24 keys so 1*16 < 24!).
+	mut rep_r := new_local_replica(r_r, mv_cfg)!
+	mut rep_c4 := new_local_replica(r_c, mv_cfg)!
+	mut a4 := new_local_replica(r_a, mv_cfg)!
+	mut p4 := new_local_replica(r_b, mv_cfg)!
+	mut p4_full := new_local_replica(r_b, mv_cfg)!
+	defer {
+		rep_r.destroy()
+		rep_c4.destroy()
+		a4.destroy()
+		p4.destroy()
+		p4_full.destroy()
+	}
+	for i in 0 .. 24 {
+		ki := make_snap_key(`m`, i)
+		vi := make_snap_val(`m`, i)
+		_ = a4.put(ki, vi, make_ts(u64(50 + i), 0, 1)!)!
+		unsafe {
+			ki.free()
+			vi.free()
+		}
+	}
+	_ = rep_r.delete(kk, make_ts(100, 0, 4)!)!
+	_ = rep_c4.put(kk, vc, make_ts(101, 0, 3)!)!
+	_ = a4.merge(&rep_r)!
+	_ = a4.merge(&rep_c4)!
+	_ = p4.merge(&a4)!
+	_ = p4_full.merge(&a4)!
+	assert a4.has_conflict(kk) && p4.has_conflict(kk)
+	a4.enable_delta_intervals(dcfg)!
+	a4.register_delta_peer_with_vv(r_b, a4.delta_interval_stats()!.head_seq, p4.version_vector())!
+	_ = rep_r.gc_tombstones(rep_r.version_vector())!
+	_ = a4.merge(&rep_r)! // drops R:1 from kk, keeping only C:1 (sibling reduction!)
+	assert !a4.has_conflict(kk)
+	mut exp4 := a4.export_changeset_for_peer_since(r_b, p4.version_vector())!
+	defer {
+		exp4.destroy()
+	}
+	assert exp4.len() == 1 // kk MUST NOT be suppressed by VV filter!
+	_ = p4.apply_peer_delta(&exp4)!
+	_ = p4_full.merge(&a4)!
+	assert !p4.has_conflict(kk) && !p4_full.has_conflict(kk)
+	n4, f4 := p4.get_value_copy_into(kk, mut dst)!
+	assert f4 && bytes_equal(dst[..n4], vc)
+
+	// ADV-05: Unrepresented physical causal removal (kept.len == 0) sets removal_barrier_seq
+	// that is NEVER bypassed by gc_horizon dominance in export_changeset_for_peer_since!
+	mut r5 := new_local_replica(r_r, mv_cfg)!
+	mut c5 := new_local_replica(r_c, mv_cfg)!
+	mut a5 := new_local_replica(r_a, mv_cfg)!
+	mut p5 := new_local_replica(r_b, mv_cfg)!
+	defer {
+		r5.destroy()
+		c5.destroy()
+		a5.destroy()
+		p5.destroy()
+	}
+	_ = r5.delete(kk, make_ts(100, 0, 4)!)!
+	_ = c5.put(kk, vc, make_ts(101, 0, 3)!)!
+	_ = a5.merge(&r5)!
+	_ = p5.merge(&r5)!
+	_ = p5.merge(&c5)! // P has {R:1 tomb, C:1 live} and dominates R:1!
+	a5.enable_delta_intervals(dcfg)!
+	a5.register_delta_peer_with_vv(r_b, a5.delta_interval_stats()!.head_seq, p5.version_vector())!
+	_ = r5.gc_tombstones(r5.version_vector())!
+	_ = a5.merge(&r5)! // kk drops to kept.len == 0 in A5!
+	assert a5.delta_interval_stats()!.removal_barrier_seq > 0
+	if mut bad5 := a5.export_changeset_for_peer_since(r_b, p5.version_vector()) {
+		bad5.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_interval_expired
+		errors.destroy_error(err)
+	}
+
+	// ADV-06: LWW changeset application matches full merge after GC (live concurrent C@50 beats
+	// P's GC'd local tombstone @200).
+	mut a6 := new_local_replica(r_a, lww_cfg)!
+	mut p6_delta := new_local_replica(r_b, lww_cfg)!
+	mut p6_full := new_local_replica(r_b, lww_cfg)!
+	mut c6 := new_local_replica(r_c, lww_cfg)!
+	defer {
+		a6.destroy()
+		p6_delta.destroy()
+		p6_full.destroy()
+		c6.destroy()
+	}
+	_ = a6.put(kk, vx, make_ts(100, 0, 1)!)!
+	_ = a6.delete(kk, make_ts(200, 0, 1)!)!
+	_ = p6_delta.merge(&a6)!
+	_ = p6_full.merge(&a6)!
+	_ = a6.gc_tombstones(a6.version_vector())!
+	_ = c6.put(kk, vc, make_ts(50, 0, 3)!)! // concurrent live value at LOWER ts=50!
+	_ = a6.merge(&c6)!
+	mut e6_live := a6.export_changeset_since(p6_delta.version_vector())!
+	defer {
+		e6_live.destroy()
+	}
+	_ = p6_delta.apply_changeset(&e6_live)!
+	_ = p6_full.merge(&a6)!
+	n6d, f6d := p6_delta.get_value_copy_into(kk, mut dst)!
+	assert f6d && bytes_equal(dst[..n6d], vc)
+	n6f, f6f := p6_full.get_value_copy_into(kk, mut dst)!
+	assert f6f && bytes_equal(dst[..n6f], vc)
+
+	// ADV-07: Identical LWW (ts, tomb, val) with distinct dots A:1 and B:1 converges on B:1
+	// across delta exchange AND subsequent full merge (zero mutual elimination!), AND seq=0
+	// never infers a non-zero acknowledgment frontier.
+	mut a7 := new_local_replica(r_a, lww_cfg)!
+	mut b7 := new_local_replica(r_b, lww_cfg)!
+	defer {
+		a7.destroy()
+		b7.destroy()
+	}
+	same_ts := make_ts(500, 0, 1)!
+	_ = a7.put(kk, vx, same_ts)!
+	_ = b7.put(kk, vx, same_ts)!
+	mut e_ab := a7.export_changeset_since(b7.version_vector())!
+	mut e_ba := b7.export_changeset_since(a7.version_vector())!
+	_ = b7.apply_changeset(&e_ab)!
+	_ = a7.apply_changeset(&e_ba)!
+	e_ab.destroy()
+	e_ba.destroy()
+	_ = a7.merge(&b7)!
+	_ = b7.merge(&a7)!
+	n7a, f7a := a7.get_value_copy_into(kk, mut dst)!
+	assert f7a && bytes_equal(dst[..n7a], vx)
+	n7b, f7b := b7.get_value_copy_into(kk, mut dst)!
+	assert f7b && bytes_equal(dst[..n7b], vx)
+
+	// Seq=0 registration on empty replica with non-zero VV never false-rejects empty peer,
+	// and explicit ACK at seq=0 preserves empty-frontier invariant.
+	mut emp_a := new_local_replica(r_a, mv_cfg)!
+	mut emp_b := new_local_replica(r_b, mv_cfg)!
+	defer {
+		emp_a.destroy()
+		emp_b.destroy()
+	}
+	_ = emp_a.vv.increment(r_a)!
+	emp_a.enable_delta_intervals(dcfg)!
+	emp_a.register_delta_peer(r_b, 0)!
+	emp_inc := emp_a.delta_peer_watermark(r_b)!.incarnation
+	emp_a.ack_delta_peer_with_vv(r_b, 0, emp_inc, emp_a.version_vector())!
+	mut emp_exp := emp_a.export_changeset_for_peer_since(r_b, emp_b.version_vector())!
+	assert emp_exp.len() == 0
+	emp_exp.destroy()
+
+	// Re-audit hardening regressions:
+	// (a) Stale explicit ACK (seq=1 < current ack_seq=2) must NOT mark inexact watermark 2 exact!
+	mut ar := new_local_replica(r_a, mv_cfg)!
+	mut br := new_local_replica(r_b, mv_cfg)!
+	mut br_rb1 := new_local_replica(r_b, mv_cfg)!
+	defer {
+		ar.destroy()
+		br.destroy()
+		br_rb1.destroy()
+	}
+	ar.enable_delta_intervals(dcfg)!
+	ar.register_delta_peer(r_b, 0)!
+	_ = ar.put(kx, vx, make_ts(100, 0, 1)!)! // seq 1
+	mut er1 := ar.export_changeset_for_peer(r_b)!
+	_ = br_rb1.apply_peer_delta(&er1)!
+	er1_inc := er1.peer_incarnation()
+	er1.destroy()
+	_ = ar.put(ky, vy, make_ts(101, 0, 1)!)! // seq 2
+	_ = ar.put(kk, vc, make_ts(102, 0, 1)!)! // seq 3 (head=3)
+	ar.ack_delta_peer(r_b, 2)! // plain historical ACK 2 -> inexact!
+	ar.ack_delta_peer_with_vv(r_b, 1, er1_inc, br_rb1.version_vector())! // stale explicit ACK 1 ignored!
+	mut er_rec := ar.export_changeset_for_peer_since(r_b, br_rb1.version_vector())!
+	assert er_rec.len() == 2 // MUST include BOTH y (seq 2) and k (seq 3), NOT omit y!
+	er_rec.destroy()
+
+	// (b) Overwritten relayed origin C:1 -> A:1 syncs C:1 into receiver's VV via apply_changeset!
+	mut cr := new_local_replica(r_c, mv_cfg)!
+	mut rel_a := new_local_replica(r_a, mv_cfg)!
+	mut rel_b := new_local_replica(r_b, mv_cfg)!
+	defer {
+		cr.destroy()
+		rel_a.destroy()
+		rel_b.destroy()
+	}
+	_ = cr.put(kx, vx, make_ts(100, 0, 3)!)! // C:1
+	_ = rel_a.merge(&cr)!
+	_ = rel_a.put(kx, vy, make_ts(101, 0, 1)!)! // A:1 overwrites C:1
+	rel_a.enable_delta_intervals(dcfg)!
+	rel_a.register_delta_peer(r_b, 0)!
+	mut erel := rel_a.export_changeset_for_peer(r_b)!
+	_ = rel_b.apply_peer_delta(&erel)!
+	rel_a.ack_delta_peer(r_b, erel.exported_seq())!
+	erel.destroy()
+	assert rel_b.version_vector().get(r_c) == 1
+	// Subsequent _since with rel_b.vv succeeds (no false resync!).
+	mut erel2 := rel_a.export_changeset_for_peer_since(r_b, rel_b.version_vector())!
+	assert erel2.len() == 0
+	erel2.destroy()
+
+	// (c) _since filtered export at ack=0 binds peer_vv as base_frontier -> rejected after empty restart!
+	mut sf_a := new_local_replica(r_a, mv_cfg)!
+	mut sf_b := new_local_replica(r_b, mv_cfg)!
+	mut sf_empty := new_local_replica(r_b, mv_cfg)!
+	defer {
+		sf_a.destroy()
+		sf_b.destroy()
+		sf_empty.destroy()
+	}
+	sf_a.enable_delta_intervals(dcfg)!
+	sf_a.register_delta_peer(r_b, 0)!
+	_ = sf_a.put(kx, vx, make_ts(100, 0, 1)!)!
+	_ = sf_b.merge(&sf_a)!
+	_ = sf_a.put(ky, vy, make_ts(101, 0, 1)!)!
+	mut sf_exp := sf_a.export_changeset_for_peer_since(r_b, sf_b.version_vector())!
+	defer {
+		sf_exp.destroy()
+	}
+	assert sf_exp.from_seq() == 0 && sf_exp.len() == 1 && sf_exp.has_base_frontier()
+	if _ := sf_empty.apply_peer_delta(&sf_exp) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_interval_expired
+		errors.destroy_error(err)
+	}
+	assert sf_empty.key_count() == 0 && sf_empty.version_vector().get(r_a) == 0
+
+	// (d) Unregister + re-register peer allocates non-repeating incarnation (blocks stale ACK!).
+	old_i := sf_a.delta_peer_watermark(r_b)!.incarnation
+	sf_a.unregister_delta_peer(r_b)!
+	sf_a.register_delta_peer(r_b, 0)!
+	new_i := sf_a.delta_peer_watermark(r_b)!.incarnation
+	assert new_i > old_i
+	if _ := sf_a.ack_delta_peer_with_vv(r_b, 1, old_i, sf_b.version_vector()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_generation_mismatch
+		errors.destroy_error(err)
+	}
+
+	// (e) Direct gc_tombstones sets removal_barrier_seq -> peer with {R:tomb, C:live} fails closed 252024!
+	mut dgc_a := new_local_replica(r_a, mv_cfg)!
+	mut dgc_c := new_local_replica(r_c, mv_cfg)!
+	mut dgc_p := new_local_replica(r_b, mv_cfg)!
+	defer {
+		dgc_a.destroy()
+		dgc_c.destroy()
+		dgc_p.destroy()
+	}
+	dgc_a.enable_delta_intervals(dcfg)!
+	dgc_a.register_delta_peer(r_b, 0)!
+	_ = dgc_a.delete(kk, make_ts(100, 0, 1)!)!
+	mut e_dgc := dgc_a.export_changeset_for_peer(r_b)!
+	_ = dgc_p.apply_peer_delta(&e_dgc)!
+	dgc_a.ack_delta_peer_with_vv(r_b, e_dgc.exported_seq(), e_dgc.peer_incarnation(),
+		dgc_p.version_vector())!
+	e_dgc.destroy()
+	_ = dgc_c.put(kk, vc, make_ts(101, 0, 3)!)!
+	_ = dgc_p.merge(&dgc_c)! // P holds {A:1 tomb, C:1 live} and dominates A:1!
+	_ = dgc_a.gc_tombstones(dgc_a.version_vector())!
+	if mut bad_dgc := dgc_a.export_changeset_for_peer_since(r_b, dgc_p.version_vector()) {
+		bad_dgc.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_interval_expired
+		errors.destroy_error(err)
+	}
+}
+
+// Explicit indexed vs sequential crossover boundary test (16*d < N vs 16*d == N) for MV and LWW modes.
+fn test_delta_interval_crossover_boundary_mv_and_lww() ! {
+	r1 := clock.new_replica_id(1)!
+	r2 := clock.new_replica_id(2)!
+	r3 := clock.new_replica_id(3)!
+	modes := [ConflictMode.multi_value_explicit, ConflictMode.lww_hybrid_clock]
+	defer {
+		unsafe { modes.free() }
+	}
+	for mode in modes {
+		cfg := LocalReplicaConfig{
+			...default_lr_cfg()
+			conflict_mode: mode
+			max_keys:      128
+		}
+		mut a := new_local_replica(r1, cfg)!
+		mut p := new_local_replica(r2, cfg)!
+		mut ext := new_local_replica(r3, cfg)!
+		defer {
+			a.destroy()
+			p.destroy()
+			ext.destroy()
+		}
+		// Seed 64 keys (k10..k73).
+		for i in 10 .. 74 {
+			k := make_snap_key(`k`, i)
+			v := make_snap_val(`v`, i)
+			_ = a.put(k, v, make_ts(u64(100 + i), 0, 1)!)!
+			unsafe {
+				k.free()
+				v.free()
+			}
+		}
+		_ = p.merge(&a)!
+		a.enable_delta_intervals(DeltaIntervalConfig{
+			max_peers:       4
+			max_intervals:   128
+			max_key_bytes:   64
+			overflow_policy: .evict_oldest
+		})!
+		a.register_delta_peer_with_vv(r2, a.delta_interval_stats()!.head_seq, p.version_vector())!
+
+		// Update 3 keys (including 1 insert k00 shifting hints + 1 conflict via ext on k30 -> d=3, 3*16=48 < 65: INDEXED PATH!).
+		k30 := make_snap_key(`k`, 30)
+		k50 := make_snap_key(`k`, 50)
+		k00 := make_snap_key(`k`, 0)
+		k60 := make_snap_key(`k`, 60)
+		k61 := make_snap_key(`k`, 61)
+		v_u := make_snap_val(`u`, 1)
+		v_e := make_snap_val(`e`, 2)
+		defer {
+			unsafe {
+				k30.free()
+				k50.free()
+				k00.free()
+				k60.free()
+				k61.free()
+				v_u.free()
+				v_e.free()
+			}
+		}
+		_ = a.put(k50, v_u, make_ts(500, 0, 1)!)!
+		_ = a.put(k00, v_u, make_ts(501, 0, 1)!)! // shifts k50 hint!
+		_ = ext.put(k30, v_e, make_ts(502, 0, 3)!)!
+		_ = a.merge(&ext)!
+		assert a.key_count() == 65
+		// Verify d=3 (48 < 65 -> indexed path) is 100% bit-exact against export_changeset_since!
+		mut pe3 := a.export_changeset_for_peer(r2)!
+		mut pe3_vv := a.export_changeset_for_peer_since(r2, p.version_vector())!
+		mut cs3 := a.export_changeset_since(p.version_vector())!
+		verify_changeset_bit_exact(&cs3, pe3.changeset())!
+		verify_changeset_bit_exact(&cs3, pe3_vv.changeset())!
+		pe3.destroy()
+		pe3_vv.destroy()
+		cs3.destroy()
+
+		// Add 4th changed key k60 -> d=4, 4*16=64 < 65 (exact N-1 indexed boundary)!
+		_ = a.put(k60, v_u, make_ts(503, 0, 1)!)!
+		mut pe4 := a.export_changeset_for_peer(r2)!
+		mut pe4_vv := a.export_changeset_for_peer_since(r2, p.version_vector())!
+		mut cs4 := a.export_changeset_since(p.version_vector())!
+		verify_changeset_bit_exact(&cs4, pe4.changeset())!
+		verify_changeset_bit_exact(&cs4, pe4_vv.changeset())!
+		pe4.destroy()
+		pe4_vv.destroy()
+		cs4.destroy()
+
+		// Add 5th changed key k61 -> d=5, 5*16=80 >= 65 (sequential crossover path)!
+		_ = a.put(k61, v_u, make_ts(504, 0, 1)!)!
+		mut pe5 := a.export_changeset_for_peer(r2)!
+		mut pe5_vv := a.export_changeset_for_peer_since(r2, p.version_vector())!
+		mut cs5 := a.export_changeset_since(p.version_vector())!
+		verify_changeset_bit_exact(&cs5, pe5.changeset())!
+		verify_changeset_bit_exact(&cs5, pe5_vv.changeset())!
+		_ = p.apply_peer_delta(&pe5_vv)!
+		a.ack_delta_peer_with_vv(r2, pe5_vv.exported_seq(), pe5_vv.peer_incarnation(),
+			p.version_vector())!
+		pe5.destroy()
+		pe5_vv.destroy()
+		cs5.destroy()
+	}
 }

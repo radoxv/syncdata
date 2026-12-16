@@ -21,10 +21,10 @@ provided through upstream interfaces; missing evidence is a blocker, not a
 waiver.
 
 Status: `.drift/config.toml` and all 4 contracts in
-`.drift/contracts/syncdata-*.toml` (37 cases) are owner-approved
-(`drift status .drift`: `4/4 current`). Local verification runs
-`make drift-gate` (ordinary local pilot gate with contract mutants via
-`tools/drift/bridges/drift_v/`); explicit release qualification additionally
-requires `bash tools/drift/run-drift.sh release` (`--phase release`) with an
+`.drift/contracts/syncdata-*.toml` (43 cases across `clock`, `merkle`, `crdt`,
+and `replica`) govern local verification (`make drift-gate` runs the ordinary
+local pilot gate with contract mutants via `tools/drift/bridges/drift_v/`);
+explicit release qualification additionally requires
+`bash tools/drift/run-drift.sh release` (`--phase release`) with an
 owner-authenticated CLI digest (`tools/drift/cli.sha256`) and protected
 upstream CI workflows per `docs/governance.md`.

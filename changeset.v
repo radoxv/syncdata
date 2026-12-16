@@ -123,8 +123,11 @@ pub fn (cs &ChangeSet) encoded_size() int {
 	if !cs.is_valid() {
 		return 0
 	}
+	if u64(cs.domain.len) > u64(max_u32) || u64(cs.entries.len) > u64(max_u32) {
+		return 0
+	}
 	ctx_sz := cs.context.encoded_size()
-	if ctx_sz <= 0 {
+	if ctx_sz <= 0 || u64(ctx_sz) > u64(max_u32) {
 		return 0
 	}
 	mut total := memory.checked_add_u64(32, u64(cs.domain.len) + u64(ctx_sz)) or {
@@ -132,6 +135,9 @@ pub fn (cs &ChangeSet) encoded_size() int {
 		return 0
 	}
 	for e in cs.entries {
+		if u64(e.key.len) > u64(max_u32) || u64(e.value.len) > u64(max_u32) {
+			return 0
+		}
 		entry_sz := u64(53) + u64(e.key.len) + u64(e.value.len)
 		total = memory.checked_add_u64(total, entry_sz) or {
 			errors.destroy_error(err)
@@ -150,7 +156,10 @@ pub fn (cs &ChangeSet) encode_into(mut dst []u8) !int {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized changeset')
 	}
 	sz := cs.encoded_size()
-	if sz <= 0 || dst.len < sz {
+	if sz <= 0 {
+		return errors.new_literal(err_overflow, .invalid_input, 'changeset exceeds wire representable size')
+	}
+	if dst.len < sz {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for changeset')
 	}
 	ctx_sz := cs.context.encoded_size()

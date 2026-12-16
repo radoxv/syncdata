@@ -22,10 +22,13 @@ descriptor):
   `SubtreeNodeView`, `MerkleBatchOp`, and `BatchPutItem` hold borrowed slices.
 - **`syncdata`:** `GCounter`, `PNCounter`, `LwwRegister`, `OrSet`,
   `MvRegister`, `Conflict`, `ResolvedConflict`, `ConflictProvenance`,
-  `ChangeSet`, `PinnedSnapshot`, `SnapshotPage`, `SnapshotStaging`,
-  `Replica[T]` (for non-owning value types `T` only), `LocalReplica`,
-  `SharedReplica`. `SnapshotPageView` holds a borrowed slice valid while its
-  owning `SnapshotPage` is alive.
+  `ChangeSet`, `DeltaIntervalBuffer`, `DeltaKeyInterval`, `PeerDeltaExport`,
+  `PinnedSnapshot`, `SnapshotPage`, `SnapshotStaging`, `Replica[T]` (for
+  non-owning value types `T` only), `LocalReplica`, `SharedReplica`.
+  `SnapshotPageView` holds a borrowed slice valid while its owning
+  `SnapshotPage` is alive; `PeerDeltaExport.changeset()` returns a borrowed
+  reference valid while its owning `PeerDeltaExport` is alive. Pure value types
+  (`PeerDeltaWatermark`, `DeltaIntervalStats`) hold zero heap pointers.
 - **`syncdata.replica`:** `Membership`, `LogEntry`, `ReplicatedLog`,
   `ReplicaSnapshot`, `RpcMessage`, `RaftReplica`, `ClusterSim`. Pure value
   types (`ReplicaStatus`, `ReadResult`, `ClusterRunReport`) hold zero heap
@@ -69,6 +72,12 @@ inside long-lived owning structs).
     `gc_tombstones`, `gc_tombstones_for_epoch`, `has_gc_horizon`,
     `gc_horizon_clone`, `generation`, `membership_epoch`,
     `advance_membership_epoch`, `pin_snapshot`, `merge_staged_snapshot`,
+    `enable_delta_intervals`, `has_delta_intervals`, `delta_interval_stats`,
+    `register_delta_peer`, `register_delta_peer_with_vv`,
+    `unregister_delta_peer`, `ack_delta_peer`, `ack_delta_peer_with_vv`,
+    `reset_delta_peer`, `reset_delta_peer_with_vv`, `delta_peer_watermark`,
+    `compact_delta_intervals`, `export_changeset_for_peer`,
+    `export_changeset_for_peer_since`, `apply_peer_delta`,
     `version_vector_clone`, `provenance_count`, `provenance_clone_at`,
     `build_merkle_tree`, `key_count`).
 - **Single-owner / externally synchronized types:** all other types

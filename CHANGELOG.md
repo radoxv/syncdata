@@ -4,7 +4,36 @@ All notable changes to `radoxv/syncdata` are documented in this file.
 
 ## [Unreleased]
 
-- No unreleased changes since `0.2.0`.
+- No unreleased changes since `0.3.0`.
+
+## 0.3.0
+
+- Root module `syncdata` (`252024..252026`): added bounded per-peer
+  delta-interval tracking and indexed `ChangeSet` export (`DeltaIntervalBuffer`,
+  `DeltaIntervalConfig`, `DeltaOverflowPolicy`, `PeerDeltaWatermark`,
+  `DeltaIntervalStats`, `DeltaKeyInterval`, `PeerDeltaExport`) using a
+  coalescing recency slab and zero-tombstone backward-shift open-addressed hash
+  index with inline `mut_seq` adaptive crossover (`16*d < N` indexed with
+  `entry_hint` fast-hit vs sequential scan), full compaction RAM reclamation,
+  per-peer monotonic `incarnation` fencing, causal acknowledgment frontiers
+  covering local and relayed origins, sibling-reduction tracking, and separate
+  GC-horizon vs unrepresented causal-removal (`removal_barrier_seq`) guards.
+- Added opt-in per-peer tracking, indexed export, and receiver-side base
+  frontier validation on `LocalReplica` and thread-safe `SharedReplica`
+  (`enable_delta_intervals`, `has_delta_intervals`, `delta_interval_stats`,
+  `register_delta_peer`, `register_delta_peer_with_vv`, `unregister_delta_peer`,
+  `ack_delta_peer`, `ack_delta_peer_with_vv`, `reset_delta_peer`,
+  `reset_delta_peer_with_vv`, `delta_peer_watermark`,
+  `compact_delta_intervals`, `export_changeset_for_peer`,
+  `export_changeset_for_peer_since`, `apply_peer_delta`) and
+  `PinnedSnapshot.delta_seq()` for gap-free post-snapshot peer watermark
+  recovery while strictly preserving `export_changeset_since` and
+  `err_unsafe_gc_horizon` (`252011`).
+- Hardened `.lww_hybrid_clock` `apply_changeset` with the same causal
+  dot-survival filter as `merge`, added deterministic final `Dot` tie-breaking
+  on identical LWW `(timestamp, tombstone, value)` tuples across write/merge/
+  delta paths, and enforced `u32` wire-length representability in
+  `ChangeSet.encoded_size` / `encode_into`.
 
 ## 0.2.0
 

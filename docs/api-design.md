@@ -58,7 +58,7 @@ contracts, policies, ownership, and evolution.
 | `put` / `remove` / `delete` | Update key-value / CRDT / Merkle state (explicit tombstones where applicable) | Bypassing causal context |
 | `prove` / `verify_proof` / `verify_inclusion_proof` / `diff` | Generate/verify Merkle inclusion proofs and $O(k \log N)$ subtree diffs | Skipping schema/domain checks |
 | `since` / `compact_through` | Incremental delta retrieval and journal compaction (`err_cursor_expired` on stale cursor) | Silent truncation or fallback |
-| `export_changeset_since` / `apply_changeset` / `apply_to` | Schema-versioned delta sync between replicas | Unversioned raw state overwrite |
+| `export_changeset_since` / `export_changeset_for_peer` / `export_changeset_for_peer_since` / `apply_changeset` / `apply_to` | Schema-versioned delta sync (full scan or indexed per-peer interval) | Unversioned raw state overwrite or silent interval truncation |
 | `conflict` / `resolve` / `apply_resolution` | Extract concurrent siblings, resolve with `ResolutionChoice`, retain `ConflictProvenance` | Silently dropping provenance |
 | `gc_tombstones` | Reclaim tombstones only when `stable_horizon` proves causal stability | Wall-clock TTL deletion |
 | `status` / `propose` / `step` / `request_read_index` / `install_snapshot` | Standard Raft node inspection, proposal, RPC step, ReadIndex, and snapshot install | Inventing non-Raft shortcuts |
@@ -69,7 +69,7 @@ contracts, policies, ownership, and evolution.
 
 - `syncdata.clock`: `250000..250999` (`250001..250011`)
 - `syncdata.merkle`: `251000..251999` (`251001..251017`)
-- `syncdata` (root): `252000..252999` (`252001..252018`)
+- `syncdata` (root): `252000..252999` (`252001..252026`)
 - `syncdata.replica`: `253000..253999` (`253001..253022`)
 - Reserved headroom: `254000..254999`
 
