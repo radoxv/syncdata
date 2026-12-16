@@ -499,7 +499,7 @@ pub fn decode_dotted_version_vector(raw []u8, cfg DotContextConfig) !DottedVersi
 	if raw.len < 16 {
 		return errors.new_literal(err_corrupt_encoding, .corrupt, 'truncated dotted version vector encoding')
 	}
-	mut r := codec.new_reader(raw, .little, clock_codec_limits(u64(raw.len), cfg.max_replicas + cfg.max_pending_dots + 4)) or {
+	mut r := codec.new_reader(raw, .little, clock_codec_limits(u64(raw.len), raw.len / 16 + 4)) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_corrupt_encoding, .corrupt, 'invalid dotted version vector encoding')
 	}
@@ -516,10 +516,10 @@ pub fn decode_dotted_version_vector(raw []u8, cfg DotContextConfig) !DottedVersi
 	if flags != 0 {
 		return errors.new_literal(err_corrupt_encoding, .corrupt, 'non-zero dotted version vector flags')
 	}
-	if base_count > u32(cfg.max_replicas) {
+	if u64(base_count) > u64(cfg.max_replicas) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'decoded base_count exceeds max_replicas')
 	}
-	if pending_count > u32(cfg.max_pending_dots) {
+	if u64(pending_count) > u64(cfg.max_pending_dots) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'decoded pending_count exceeds max_pending_dots')
 	}
 	total_items := memory.checked_add_u64(u64(base_count), u64(pending_count)) or {

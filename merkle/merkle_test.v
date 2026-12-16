@@ -1471,3 +1471,216 @@ fn test_merkle_subtree_wire_sync_and_tamper() {
 		assert false
 	}
 }
+
+struct MerkleFuzzRng {
+mut:
+	state u64
+}
+
+fn (mut r MerkleFuzzRng) next() u64 {
+	mut x := r.state
+	x ^= x << 13
+	x ^= x >> 7
+	x ^= x << 17
+	r.state = x
+	return x
+}
+
+fn run_merkle_proof_and_subtree_wire_property() ! {
+	cfg := mk_tree_cfg(1, 'proof.prop.v1', 64)
+	mut t := new_merkle_tree(cfg)!
+	defer {
+		t.destroy()
+	}
+	for i in 0 .. 20 {
+		k, v := make_test_kv(`p`, i)
+		t.put(k, v)!
+		unsafe {
+			k.free()
+			v.free()
+		}
+	}
+	tk, tv := make_test_kv(`p`, 7)
+	defer {
+		unsafe {
+			tk.free()
+			tv.free()
+		}
+	}
+	root := t.root()!
+	mut proof := t.prove(tk)!
+	defer {
+		proof.destroy()
+	}
+	psz := proof.encoded_size()
+	mut praw := []u8{len: psz, cap: psz}
+	defer {
+		unsafe { praw.free() }
+	}
+	_ = proof.encode_into(mut praw)!
+
+	// 1. Exhaustive truncation at EVERY length 0 .. psz-1 must fail closed.
+	for trunc_len in 0 .. psz {
+		if mut d := decode_inclusion_proof(praw[..trunc_len], 256, max_domain_tag_bytes) {
+			d.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_corrupt_record
+			errors.destroy_error(err)
+		}
+	}
+	// Trailing byte rejected.
+	mut ptrail := []u8{len: psz + 1, cap: psz + 1}
+	defer {
+		unsafe { ptrail.free() }
+	}
+	for i in 0 .. psz {
+		ptrail[i] = praw[i]
+	}
+	ptrail[psz] = 0
+	if mut d := decode_inclusion_proof(ptrail, 256, max_domain_tag_bytes) {
+		d.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_record
+		errors.destroy_error(err)
+	}
+
+	// 2. Single-bit flip at EVERY byte offset of encoded InclusionProof must fail either decode or verify!
+	mut pmut := []u8{len: psz, cap: psz}
+	defer {
+		unsafe { pmut.free() }
+	}
+	for off in 0 .. psz {
+		for j in 0 .. psz {
+			pmut[j] = praw[j]
+		}
+		pmut[off] ^= 0x01
+		if mut d := decode_inclusion_proof(pmut, 256, max_domain_tag_bytes) {
+			if _ := verify_inclusion_proof(root, 1, 'proof.prop.v1', tk, tv, &d) {
+				d.destroy()
+				assert false
+			} else {
+				errors.destroy_error(err)
+			}
+			d.destroy()
+		} else {
+			errors.destroy_error(err)
+		}
+	}
+
+	// 3. Single-leaf proof (0 steps) tamper check.
+	mut t1 := new_merkle_tree(cfg)!
+	defer {
+		t1.destroy()
+	}
+	t1.put(tk, tv)!
+	r1 := t1.root()!
+	mut pr1 := t1.prove(tk)!
+	defer {
+		pr1.destroy()
+	}
+	assert pr1.step_count() == 0
+	verify_inclusion_proof(r1, 1, 'proof.prop.v1', tk, tv, &pr1)!
+	bad_v := [u8(`b`), `a`, `d`]
+	defer {
+		unsafe { bad_v.free() }
+	}
+	if _ := verify_inclusion_proof(r1, 1, 'proof.prop.v1', tk, bad_v, &pr1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_proof_invalid
+		errors.destroy_error(err)
+	}
+
+	// 4. Exhaustive truncation & randomized mutation on SubtreeSnapshot SMS1 frames.
+	lim := SubtreeLimits{
+		max_depth:       4
+		max_nodes:       64
+		max_key_bytes:   64
+		max_total_bytes: 16384
+	}
+	mut sub := t.export_subtree(root_subtree_prefix(), lim)!
+	defer {
+		sub.destroy()
+	}
+	ssz := sub.encoded_size()
+	mut sraw := []u8{len: ssz, cap: ssz}
+	defer {
+		unsafe { sraw.free() }
+	}
+	_ = sub.encode_into(mut sraw)!
+	for trunc_len in 0 .. ssz {
+		if mut d := decode_subtree_snapshot(sraw[..trunc_len], lim) {
+			d.destroy()
+			assert false
+		} else {
+			errors.destroy_error(err)
+		}
+	}
+	mut rng := MerkleFuzzRng{
+		state: 0x9876543210fedcba
+	}
+	mut smut := []u8{len: ssz, cap: ssz}
+	defer {
+		unsafe { smut.free() }
+	}
+	for _ in 0 .. 150 {
+		for j in 0 .. ssz {
+			smut[j] = sraw[j]
+		}
+		flips := int(rng.next() % 3) + 1
+		for _ in 0 .. flips {
+			idx := int(rng.next() % u64(ssz))
+			mask := u8(1 << (rng.next() & 7))
+			smut[idx] ^= mask
+		}
+		if mut d := decode_subtree_snapshot(smut, lim) {
+			assert d.is_valid()
+			mut reenc := []u8{len: d.encoded_size(), cap: d.encoded_size()}
+			_ = d.encode_into(mut reenc) or {
+				unsafe { reenc.free() }
+				d.destroy()
+				return err
+			}
+			assert bytes_equal(reenc, smut)
+			unsafe { reenc.free() }
+			d.destroy()
+		} else {
+			errors.destroy_error(err)
+		}
+	}
+
+	// 5. Journal record decode u64 length overflow check.
+	mut jbad := []u8{len: 17, cap: 17}
+	defer {
+		unsafe { jbad.free() }
+	}
+	jbad[0] = `S`
+	jbad[1] = `C`
+	jbad[2] = `J`
+	jbad[3] = `1`
+	write_u32_le(mut jbad, 4, u32(1))
+	jbad[8] = u8(1)
+	write_u32_le(mut jbad, 9, u32(0x4000_0000))
+	write_u32_le(mut jbad, 13, u32(0x4000_0000))
+	jcfg := mk_cj_cfg(1, 8, .memory_only)
+	if mut rec := decode_journal_record_payload(1, jbad, ChangeJournalConfig{
+		...jcfg
+		max_key_bytes:   max_i32
+		max_value_bytes: max_i32
+	}) {
+		rec.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_record
+		errors.destroy_error(err)
+	}
+}
+
+fn test_merkle_proof_and_subtree_wire_truncation_and_integrity_property() {
+	run_merkle_proof_and_subtree_wire_property() or {
+		errors.destroy_error(err)
+		assert false
+	}
+}

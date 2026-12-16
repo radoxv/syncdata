@@ -4,7 +4,48 @@ All notable changes to `radoxv/syncdata` are documented in this file.
 
 ## [Unreleased]
 
-- No unreleased changes since `0.3.0`.
+- Wire codecs (`changeset.v`, `crdt.v`, `snapshot.v`, `clock/clock.v`,
+  `clock/dvv.v`, `merkle/journal.v`, `replica/membership.v`, `replica/log.v`,
+  `replica/raft.v`): added pre-allocation remaining-byte bounds checks before
+  allocating decoded slices in `decode_changeset`, `decode_orset`,
+  `decode_mv_register`, and `decode_rpc_message`; enforced
+  `origin.equal(dot.replica_id())` in `decode_changeset` and
+  `decode_mv_register` and single-sibling-per-key `.lww_hybrid_clock`
+  validation in `decode_changeset`; replaced $O(E^2)$ dot-equivocation scanning
+  in `decode_changeset` with $O(E \log E)$ heapsort; enforced full
+  `vv == dvv.base` bijection in `validate_snapshot_clock_invariants` (rejecting
+  impossible `SSP1` page-0 clock pairs where `vv` disagrees with `dvv`'s
+  contiguous base); enforced RPC kind/payload flag consistency in
+  `decode_rpc_message`; derived `clock` codec element ceilings from frame length
+  to avoid signed `int` overflow near `max_int`; and eliminated truncating
+  `u32(int_limit)` comparisons and unchecked `int` length arithmetic across all
+  decoders and log replay.
+- CRDT & delta-interval hardening (`syncdata.v`, `delta_interval.v`): synced
+  compacted third-party DVV contiguous counters into `VersionVector` during
+  `merge_raw_state` via `lr_sync_vv_from_dvv`; switched
+  `LocalReplica.build_merkle_tree` value-ceiling sizing to checked `u64`
+  arithmetic (`err_overflow` on overflow); enforced monotonic causal frontier
+  dominance on `ack_delta_peer_with_vv`, `register_delta_peer_with_vv`, and
+  `reset_delta_peer_with_vv` (rejecting regressed or non-dominating `peer_vv`
+  with `err_interval_expired` while keeping reordered older same-`seq` duplicate
+  ACKs idempotent); and emitted all historically reduced sibling keys
+  (`e.reduction_seq > 0`) during the `build_full_vv_peer_export` fallback scan.
+- Raft hardening (`replica/raft.v`, `replica/log.v`, `replica/membership.v`):
+  prevented concurrent `ReadIndex` starvation under dropped heartbeats by
+  confirming all same-term pending reads with `read_id <= read_seq` within
+  `[term_min_read_id, next_read_id)` (ignoring forged out-of-range `read_seq`
+  and guarding `next_read_id == max_u64`) and propagating
+  `latest_unconfirmed_read_id()` on pipelined `AppendEntries`; pre-validated
+  inbound RPC structure, membership kind/phase correspondence, and outbound
+  response capacity before term/role transitions and log/membership mutations;
+  bounded `append_entries_resp` / `install_snapshot_resp` `match_index` against
+  `last_index()` and guarded `max_u64` index/successor wraps in log entries,
+  snapshots, and Raft proposals; and aligned `ReplicatedLog.install_snapshot`
+  with per-list `max_nodes` membership bounds so Raft §6 voter swaps at capacity
+  (`C_old ∪ C_new <= 2*max_nodes`) snapshot and recover cleanly.
+- Added randomized untrusted wire property tests (`SCS1`, `SSP1`, `SVC1`,
+  `SDV1`, `SMP1`, `SMS1`, `SRPC`) and defensive regression tests across
+  `clock`, `merkle`, `syncdata`, and `replica`.
 
 ## 0.3.0
 

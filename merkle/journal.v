@@ -267,17 +267,20 @@ fn decode_journal_record_payload(seq u64, raw []u8, cfg ChangeJournalConfig) !Ch
 	} else {
 		return errors.new_literal(err_corrupt_record, .corrupt, 'invalid change journal record op')
 	}
-	klen := int(read_u32_le(raw, 9))
-	vlen := int(read_u32_le(raw, 13))
-	if klen <= 0 || klen > cfg.max_key_bytes || vlen < 0 || vlen > cfg.max_value_bytes {
+	klen_u32 := read_u32_le(raw, 9)
+	vlen_u32 := read_u32_le(raw, 13)
+	if klen_u32 == 0 || u64(klen_u32) > u64(cfg.max_key_bytes)
+		|| u64(vlen_u32) > u64(cfg.max_value_bytes) {
 		return errors.new_literal(err_corrupt_record, .corrupt, 'invalid change journal record lengths')
 	}
-	if op == .delete && vlen != 0 {
+	if op == .delete && vlen_u32 != 0 {
 		return errors.new_literal(err_corrupt_record, .corrupt, 'delete change record must have empty value')
 	}
-	if raw.len != 17 + klen + vlen {
+	if u64(raw.len) != u64(17) + u64(klen_u32) + u64(vlen_u32) {
 		return errors.new_literal(err_corrupt_record, .corrupt, 'change journal record length mismatch')
 	}
+	klen := int(klen_u32)
+	vlen := int(vlen_u32)
 	key_buf := clone_u8_slice(raw[17..17 + klen])
 	val_buf := if vlen > 0 { clone_u8_slice(raw[17 + klen..]) } else { []u8{} }
 	return ChangeRecord{

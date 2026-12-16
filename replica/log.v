@@ -91,7 +91,7 @@ fn entry_kind_to_byte(k LogEntryKind) u8 {
 
 // new_log_entry constructs an owned validated LogEntry copying payload.
 pub fn new_log_entry(index u64, term u64, kind LogEntryKind, payload []u8) !LogEntry {
-	if index == 0 || term == 0 || kind == .unset {
+	if index == 0 || index == max_u64 || term == 0 || kind == .unset {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid log entry metadata')
 	}
 	return LogEntry{
@@ -197,7 +197,8 @@ fn new_replica_snapshot_val(last_included_index u64, last_included_term u64, mem
 	if max_snapshot_bytes <= 0 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'max_snapshot_bytes must be positive')
 	}
-	if last_included_index == 0 || last_included_term == 0 || !membership.is_valid() {
+	if last_included_index == 0 || last_included_index == max_u64 || last_included_term == 0
+		|| !membership.is_valid() {
 		return errors.new_literal(err_snapshot_invalid, .invalid_input, 'invalid snapshot metadata or membership')
 	}
 	if state_bytes.len > max_snapshot_bytes {
@@ -362,12 +363,12 @@ pub fn decode_replica_snapshot(raw []u8, max_nodes int, max_snapshot_bytes int) 
 	}
 	last_idx := read_u64_le_at(raw, 8)
 	last_term := read_u64_le_at(raw, 16)
-	if last_idx == 0 || last_term == 0 {
-		return errors.new_literal(err_snapshot_corrupt, .corrupt, 'snapshot index and term must be non-zero')
+	if last_idx == 0 || last_idx == max_u64 || last_term == 0 {
+		return errors.new_literal(err_snapshot_corrupt, .corrupt, 'snapshot index and term must be valid non-zero')
 	}
 	memb_len := read_u32_le_at(raw, 56)
 	state_len := read_u32_le_at(raw, 60)
-	if memb_len < 16 || state_len > u32(max_snapshot_bytes) {
+	if memb_len < 16 || u64(state_len) > u64(max_snapshot_bytes) {
 		return errors.new_literal(err_snapshot_corrupt, .corrupt, 'invalid snapshot section lengths')
 	}
 	expected := u64(64) + u64(memb_len) + u64(state_len)
@@ -616,7 +617,7 @@ fn (mut l ReplicatedLog) replay_from_journal() ! {
 					return err
 				}
 				plen := read_u32_le_at(pv, 18)
-				if u64(pv.len) != u64(22) + u64(plen) || plen > u32(l.cfg.max_entry_bytes) {
+				if u64(pv.len) != u64(22) + u64(plen) || u64(plen) > u64(l.cfg.max_entry_bytes) {
 					rec.destroy()
 					return errors.new_literal(err_corrupt_encoding, .corrupt, 'invalid append payload length')
 				}
@@ -988,7 +989,7 @@ pub fn (mut l ReplicatedLog) install_snapshot(snap &ReplicaSnapshot) !bool {
 	if snap.state_view().len > l.cfg.max_snapshot_bytes {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'snapshot exceeds max_snapshot_bytes')
 	}
-	if snap.memb.voter_count() > l.cfg.max_nodes {
+	if snap.memb.old_voters.len > l.cfg.max_nodes || snap.memb.new_voters.len > l.cfg.max_nodes {
 		return errors.new_literal(err_invalid_membership, .invalid_input, 'snapshot membership exceeds max_nodes')
 	}
 	snap.verify()!

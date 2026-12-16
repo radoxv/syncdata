@@ -3461,3 +3461,594 @@ fn test_delta_interval_crossover_boundary_mv_and_lww() ! {
 		cs5.destroy()
 	}
 }
+
+struct SdFuzzRng {
+mut:
+	state u64
+}
+
+fn (mut r SdFuzzRng) next() u64 {
+	mut x := r.state
+	x ^= x << 13
+	x ^= x >> 7
+	x ^= x << 17
+	r.state = x
+	return x
+}
+
+fn test_wire_untrusted_scs1_ssp1_randomized_property() ! {
+	r1 := clock.new_replica_id(1)!
+	r2 := clock.new_replica_id(2)!
+	cfg := default_lr_cfg()
+	mut a := new_local_replica(r1, cfg)!
+	mut b := new_local_replica(r2, cfg)!
+	defer {
+		a.destroy()
+		b.destroy()
+	}
+	k1 := [u8(`k`), `1`]
+	k2 := [u8(`k`), `2`]
+	v1 := [u8(`v`), `1`]
+	v2 := [u8(`v`), `2`]
+	defer {
+		unsafe {
+			k1.free()
+			k2.free()
+			v1.free()
+			v2.free()
+		}
+	}
+	_ = a.put(k1, v1, make_ts(100, 0, 1)!)!
+	_ = a.put(k2, v2, make_ts(101, 0, 1)!)!
+	_ = b.put(k1, v2, make_ts(102, 0, 2)!)!
+	_ = a.merge(&b)!
+
+	mut empty_vv := new_version_vector(clock.VectorClockConfig{
+		max_replicas: 8
+		max_counter:  1000
+	})!
+	defer {
+		empty_vv.destroy()
+	}
+	mut cs := a.export_changeset_since(&empty_vv)!
+	defer {
+		cs.destroy()
+	}
+	cs_sz := cs.encoded_size()
+	mut cs_raw := []u8{len: cs_sz, cap: cs_sz}
+	defer {
+		unsafe { cs_raw.free() }
+	}
+	_ = cs.encode_into(mut cs_raw)!
+
+	cs_lim := ChangeSetLimits{
+		max_entries:      64
+		max_key_bytes:    64
+		max_value_bytes:  256
+		max_replicas:     8
+		max_counter:      1000
+		max_pending_dots: 16
+		max_total_bytes:  4096
+	}
+
+	// Regression W2a: forged SCS1 entry where origin != dot.replica_id() must be rejected!
+	mut forged_orig := clone_bytes(cs_raw)
+	defer {
+		unsafe { forged_orig.free() }
+	}
+	dom_len := int(read_u32_le(forged_orig, 20))
+	ctx_sz := int(read_u32_le(forged_orig, 24))
+	ent0_off := 32 + dom_len + ctx_sz
+	write_u64_le(mut forged_orig, ent0_off, u64(999)) // entry origin=999 while dot.replica=1
+	if mut bad := decode_changeset(forged_orig, cs_lim) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_encoding
+		errors.destroy_error(err)
+	}
+
+	// Regression W2b: forged SMV1 MvRegister sibling where origin != dot.replica_id() must be rejected!
+	mv_cfg := MvRegisterConfig{
+		max_siblings:     8
+		max_value_bytes:  64
+		max_replicas:     8
+		max_pending_dots: 16
+		max_counter:      1000
+	}
+	mut mv := new_mv_register(mv_cfg)!
+	defer {
+		mv.destroy()
+	}
+	_ = mv.set(r1, v1, make_ts(100, 0, 1)!)!
+	mv_sz := mv.encoded_size()
+	mut mv_raw := []u8{len: mv_sz, cap: mv_sz}
+	defer {
+		unsafe { mv_raw.free() }
+	}
+	_ = mv.encode_into(mut mv_raw)!
+	mv_ctx_sz := int(read_u32_le(mv_raw, 4))
+	write_u64_le(mut mv_raw, 16 + mv_ctx_sz, u64(777))
+	if mut bad_mv := decode_mv_register(mv_raw, mv_cfg) {
+		bad_mv.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_encoding
+		errors.destroy_error(err)
+	}
+
+	// Regression W1c: forged SCS1 in lww_hybrid_clock mode with 2 entries for the same key must fail closed!
+	mut forged_lww := clone_bytes(cs_raw)
+	defer {
+		unsafe { forged_lww.free() }
+	}
+	forged_lww[16] = u8(ConflictMode.lww_hybrid_clock)
+	if mut bad_lww := decode_changeset(forged_lww, cs_lim) {
+		bad_lww.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_encoding
+		errors.destroy_error(err)
+	}
+
+	// Regression W1: SCS1/SOS1/SMV1 pre-allocation amplification bombs rejected before allocating!
+	mut bomb_cs := clone_bytes(cs_raw[..ent0_off])
+	defer {
+		unsafe { bomb_cs.free() }
+	}
+	write_u32_le(mut bomb_cs, 28, u32(100_000))
+	if mut bad_bomb := decode_changeset(bomb_cs, ChangeSetLimits{
+		...cs_lim
+		max_entries: 200_000
+	}) {
+		bad_bomb.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_encoding
+		errors.destroy_error(err)
+	}
+
+	mut bomb_mv := clone_bytes(mv_raw[..16 + mv_ctx_sz])
+	defer {
+		unsafe { bomb_mv.free() }
+	}
+	write_u32_le(mut bomb_mv, 8, u32(100_000))
+	if mut bad_mvb := decode_mv_register(bomb_mv, MvRegisterConfig{
+		...mv_cfg
+		max_siblings: 200_000
+	}) {
+		bad_mvb.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_encoding
+		errors.destroy_error(err)
+	}
+
+	os_cfg := OrSetConfig{
+		max_elements:      8
+		max_tags:          200_000
+		max_element_bytes: 16
+		max_replicas:      4
+		max_pending_dots:  8
+		max_counter:       100
+	}
+	mut ors := new_orset(r1, os_cfg)!
+	defer {
+		ors.destroy()
+	}
+	_ = ors.add(k1)!
+	os_sz := ors.encoded_size()
+	mut os_raw := []u8{len: os_sz, cap: os_sz}
+	defer {
+		unsafe { os_raw.free() }
+	}
+	_ = ors.encode_into(mut os_raw)!
+	os_ctx_sz := int(read_u32_le(os_raw, 12))
+	mut bomb_os := clone_bytes(os_raw[..24 + os_ctx_sz])
+	defer {
+		unsafe { bomb_os.free() }
+	}
+	write_u32_le(mut bomb_os, 16, u32(100_000))
+	if mut bad_osb := decode_orset(bomb_os, os_cfg) {
+		bad_osb.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_encoding
+		errors.destroy_error(err)
+	}
+
+	// Regression W3a: SSP1 page 0 with valid SHA-256 digests but impossible (vv={}, dvv={R1:1})
+	// must be rejected by validate_snapshot_clock_invariants / SnapshotStaging.stage_page!
+	mut vv_empty := new_version_vector(clock.VectorClockConfig{ max_replicas: 8, max_counter: 1000 })!
+	mut dvv_nonempty := clock.new_dotted_version_vector(clock.DotContextConfig{
+		max_replicas:     8
+		max_pending_dots: 16
+		max_counter:      1000
+	})!
+	mut gc_emp := new_version_vector(clock.VectorClockConfig{ max_replicas: 8, max_counter: 1000 })!
+	defer {
+		vv_empty.destroy()
+		dvv_nonempty.destroy()
+		gc_emp.destroy()
+	}
+	dvv_nonempty.observe(clock.new_dot(r1, 1)!)!
+	if _ := validate_snapshot_clock_invariants(&vv_empty, &dvv_nonempty, false, &gc_emp) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_encoding
+		errors.destroy_error(err)
+	}
+	// Also construct a full valid-SHA256 SSP1 page 0 with (vv={}, dvv={R1:1}) and pass through wire + stage_page!
+	vvs := vv_empty.encoded_size()
+	dvvs := dvv_nonempty.encoded_size()
+	mut bad_p0_body := []u8{len: 13 + vvs + dvvs, cap: 13 + vvs + dvvs}
+	defer {
+		unsafe { bad_p0_body.free() }
+	}
+	write_u32_le(mut bad_p0_body, 0, u32(vvs))
+	write_u32_le(mut bad_p0_body, 4, u32(dvvs))
+	bad_p0_body[8] = 0
+	write_u32_le(mut bad_p0_body, 9, u32(0))
+	mut b_vv_sl := unsafe { bad_p0_body[13..13 + vvs] }
+	_ = vv_empty.encode_into(mut b_vv_sl)!
+	mut b_dvv_sl := unsafe { bad_p0_body[13 + vvs..13 + vvs + dvvs] }
+	_ = dvv_nonempty.encode_into(mut b_dvv_sl)!
+	fake_snap_dig := snapshot_commit_header(r1, 1, .multi_value_explicit, 'syncdata.test.v1',
+		1, 1, 0, &vv_empty, &dvv_nonempty, false, &gc_emp)!
+	fake_page_dig := compute_snapshot_page_digest(r1, 1, .multi_value_explicit, true,
+		'syncdata.test.v1', 1, 1, 0, 0, 0, 0, fake_snap_dig, bad_p0_body)
+	mut fake_pg := SnapshotPage{
+		origin_val:           r1
+		schema_val:           1
+		conflict_mode_val:    .multi_value_explicit
+		generation_val:       1
+		membership_epoch_val: 1
+		cursor_val:           0
+		next_cursor_val:      0
+		total_entries_val:    0
+		record_count_val:     0
+		is_last_val:          true
+		snapshot_digest_val:  fake_snap_dig
+		digest_val:           fake_page_dig
+		initialized:          true
+		domain:               clone_string('syncdata.test.v1')
+		body:                 clone_bytes(bad_p0_body)
+	}
+	defer {
+		fake_pg.destroy()
+	}
+	mut fake_wire := []u8{len: fake_pg.encoded_size(), cap: fake_pg.encoded_size()}
+	defer {
+		unsafe { fake_wire.free() }
+	}
+	_ = fake_pg.encode_into(mut fake_wire)!
+	mut dec_fake := decode_snapshot_page(fake_wire, 4096)!
+	defer {
+		dec_fake.destroy()
+	}
+	mut stg_fake := new_snapshot_staging(b.snapshot_decode_limits(4096)!)!
+	defer {
+		stg_fake.destroy()
+	}
+	if _ := stg_fake.stage_page(&dec_fake) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_encoding
+		errors.destroy_error(err)
+	}
+	assert !stg_fake.has_header()
+
+	// Exhaustive truncation + oversize + randomized bit-flip fuzzing on SCS1 and SSP1 frames.
+	for trunc_len in 0 .. cs_sz {
+		if mut d := decode_changeset(cs_raw[..trunc_len], cs_lim) {
+			d.destroy()
+			assert false
+		} else {
+			errors.destroy_error(err)
+		}
+	}
+	if mut d := decode_changeset(cs_raw, ChangeSetLimits{
+		...cs_lim
+		max_total_bytes: cs_sz - 1
+	}) {
+		d.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+
+	mut snap := a.pin_snapshot()!
+	defer {
+		snap.destroy()
+	}
+	mut pg0 := snap.export_page(0, PageLimits{ max_records: 8, max_bytes: 4096 })!
+	defer {
+		pg0.destroy()
+	}
+	pg_sz := pg0.encoded_size()
+	mut pg_raw := []u8{len: pg_sz, cap: pg_sz}
+	defer {
+		unsafe { pg_raw.free() }
+	}
+	_ = pg0.encode_into(mut pg_raw)!
+	for trunc_len in 0 .. pg_sz {
+		if mut d := decode_snapshot_page(pg_raw[..trunc_len], 4096) {
+			d.destroy()
+			assert false
+		} else {
+			errors.destroy_error(err)
+		}
+	}
+	if mut d := decode_snapshot_page(pg_raw, if pg_sz - 1 >= min_snapshot_page_bytes {
+		pg_sz - 1
+	} else {
+		min_snapshot_page_bytes
+	}) {
+		if pg_sz > min_snapshot_page_bytes {
+			d.destroy()
+			assert false
+		}
+		d.destroy()
+	} else {
+		errors.destroy_error(err)
+	}
+
+	mut rng := SdFuzzRng{
+		state: 0x13579bdf2468ace0
+	}
+	mut cs_mut := []u8{len: cs_sz, cap: cs_sz}
+	mut pg_mut := []u8{len: pg_sz, cap: pg_sz}
+	defer {
+		unsafe {
+			cs_mut.free()
+			pg_mut.free()
+		}
+	}
+	for _ in 0 .. 200 {
+		for j in 0 .. cs_sz {
+			cs_mut[j] = cs_raw[j]
+		}
+		flips := int(rng.next() % 4) + 1
+		for _ in 0 .. flips {
+			idx := int(rng.next() % u64(cs_sz))
+			mask := u8(1 << (rng.next() & 7))
+			cs_mut[idx] ^= mask
+		}
+		if mut d := decode_changeset(cs_mut, cs_lim) {
+			mut reenc := []u8{len: d.encoded_size(), cap: d.encoded_size()}
+			_ = d.encode_into(mut reenc) or {
+				unsafe { reenc.free() }
+				d.destroy()
+				return err
+			}
+			assert bytes_equal(reenc, cs_mut)
+			unsafe { reenc.free() }
+			d.destroy()
+		} else {
+			errors.destroy_error(err)
+		}
+
+		for j in 0 .. pg_sz {
+			pg_mut[j] = pg_raw[j]
+		}
+		pflips := int(rng.next() % 4) + 1
+		for _ in 0 .. pflips {
+			idx := int(rng.next() % u64(pg_sz))
+			mask := u8(1 << (rng.next() & 7))
+			pg_mut[idx] ^= mask
+		}
+		if mut d := decode_snapshot_page(pg_mut, 4096) {
+			d.verify_digest() or {
+				d.destroy()
+				return err
+			}
+			mut reenc_pg := []u8{len: d.encoded_size(), cap: d.encoded_size()}
+			_ = d.encode_into(mut reenc_pg) or {
+				unsafe { reenc_pg.free() }
+				d.destroy()
+				return err
+			}
+			assert bytes_equal(reenc_pg, pg_mut)
+			unsafe { reenc_pg.free() }
+			d.destroy()
+		} else {
+			errors.destroy_error(err)
+		}
+	}
+}
+
+fn test_merge_raw_state_syncs_compacted_third_party_vv_and_merkle_overflow() ! {
+	r1 := clock.new_replica_id(1)!
+	r2 := clock.new_replica_id(2)!
+	r3 := clock.new_replica_id(3)!
+	cfg := default_lr_cfg()
+	mut rep1 := new_local_replica(r1, cfg)!
+	mut rep2 := new_local_replica(r2, cfg)!
+	mut rep3 := new_local_replica(r3, cfg)!
+	defer {
+		rep1.destroy()
+		rep2.destroy()
+		rep3.destroy()
+	}
+	k1 := [u8(`k`), `1`]
+	k2 := [u8(`k`), `2`]
+	v1 := [u8(`v`), `1`]
+	v2 := [u8(`v`), `2`]
+	defer {
+		unsafe {
+			k1.free()
+			k2.free()
+			v1.free()
+			v2.free()
+		}
+	}
+	// R3 writes k1 -> (R3,1); R2 merges R3 and overwrites k1 -> no R3 siblings left in R2!
+	_ = rep3.put(k1, v1, make_ts(100, 0, 3)!)!
+	_ = rep2.merge(&rep3)!
+	_ = rep2.put(k1, v2, make_ts(101, 0, 2)!)!
+	// R1 observes out-of-order pending dot (R3,2) in its DVV without any surviving R3 entry.
+	rep1.dvv.observe(clock.new_dot(r3, 2)!)!
+	assert rep1.dvv.pending_dot_count() == 1
+	assert rep1.version_vector().get(r3) == 0
+
+	// Regression W3b: merging rep2 into rep1 compacts (R3,1)+(R3,2) -> contiguous(R3)=2;
+	// rep1.version_vector().get(r3) MUST advance to 2 (not lag at 1)!
+	_ = rep1.merge(&rep2)!
+	assert rep1.dvv.contiguous_counter(r3) == 2
+	assert rep1.version_vector().get(r3) == 2
+
+	// Regression 2c: build_merkle_tree must reject huge max_value_bytes*max_siblings with err_overflow
+	// instead of signed-int UB!
+	mut big_rep := new_local_replica(r1, LocalReplicaConfig{
+		...cfg
+		max_value_bytes: max_i32
+		max_siblings:    max_i32
+	})!
+	defer {
+		big_rep.destroy()
+	}
+	if mut mt := big_rep.build_merkle_tree() {
+		mt.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+}
+
+fn test_delta_interval_defensive_ack_regression_and_fallback_reduction() ! {
+	r_a := clock.new_replica_id(1)!
+	r_b := clock.new_replica_id(2)!
+	r_c := clock.new_replica_id(3)!
+	r_r := clock.new_replica_id(4)!
+	cfg := LocalReplicaConfig{
+		...default_lr_cfg()
+		max_keys: 64
+	}
+	dcfg := DeltaIntervalConfig{
+		max_peers:       8
+		max_intervals:   64
+		max_key_bytes:   64
+		overflow_policy: .evict_oldest
+	}
+	k1 := [u8(`k`), `1`]
+	k2 := [u8(`k`), `2`]
+	kk := [u8(`k`), `k`]
+	v1 := [u8(`v`), `1`]
+	v2 := [u8(`v`), `2`]
+	vc := [u8(`v`), `c`]
+	mut dst := []u8{len: 32, cap: 32}
+	defer {
+		unsafe {
+			k1.free()
+			k2.free()
+			kk.free()
+			v1.free()
+			v2.free()
+			vc.free()
+			dst.free()
+		}
+	}
+
+	// Regression D1a: ack_delta_peer_with_vv with regressed peer_vv MUST fail closed (err_interval_expired)
+	// and MUST NOT advance ack_seq or allow compaction of unapplied deltas!
+	mut a := new_local_replica(r_a, cfg)!
+	mut b := new_local_replica(r_b, cfg)!
+	mut b_empty := new_local_replica(r_b, cfg)!
+	defer {
+		a.destroy()
+		b.destroy()
+		b_empty.destroy()
+	}
+	a.enable_delta_intervals(dcfg)!
+	a.register_delta_peer(r_b, 0)!
+	_ = a.put(k1, v1, make_ts(100, 0, 1)!)!
+	mut e1 := a.export_changeset_for_peer(r_b)!
+	_ = b.apply_peer_delta(&e1)!
+	inc1 := e1.peer_incarnation()
+	a.ack_delta_peer_with_vv(r_b, e1.exported_seq(), inc1, b.version_vector())!
+	e1.destroy()
+	assert a.delta_peer_watermark(r_b)!.ack_seq == 1
+
+	_ = a.put(k2, v2, make_ts(101, 0, 1)!)! // head_seq == 2
+	// B silently restarts empty and tries to ACK seq=2 with empty_vv -> MUST reject!
+	if _ := a.ack_delta_peer_with_vv(r_b, 2, inc1, b_empty.version_vector()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_interval_expired
+		errors.destroy_error(err)
+	}
+	assert a.delta_peer_watermark(r_b)!.ack_seq == 1
+
+	// Regression D1b: ack_delta_peer_with_vv at head_seq with peer_vv not dominating head_vv MUST reject!
+	if _ := a.ack_delta_peer_with_vv(r_b, 2, inc1, b.version_vector()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_interval_expired
+		errors.destroy_error(err)
+	}
+	assert a.delta_peer_watermark(r_b)!.ack_seq == 1
+
+	// Regression D1c (Rev-M2): reordered duplicate explicit ACK at the SAME seq with vv1 < vv2
+	// MUST be an idempotent no-op (not a false resync error)!
+	mut vv_plus := b.version_vector().clone()!
+	defer {
+		vv_plus.destroy()
+	}
+	_ = vv_plus.increment(r_c)! // vv_plus strictly dominates b.version_vector()
+	a.ack_delta_peer_with_vv(r_b, 1, inc1, &vv_plus)!
+	a.ack_delta_peer_with_vv(r_b, 1, inc1, b.version_vector())! // reordered older duplicate at seq=1 -> no-op!
+	assert a.delta_peer_watermark(r_b)!.ack_seq == 1
+
+	// Regression D1d (Adv-H5): register_delta_peer_with_vv / reset_delta_peer_with_vv at head_seq > 0
+	// with peer_vv not dominating head_vv MUST fail closed with err_interval_expired!
+	if _ := a.register_delta_peer_with_vv(r_c, 2, b_empty.version_vector()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_interval_expired
+		errors.destroy_error(err)
+	}
+	if _ := a.reset_delta_peer_with_vv(r_b, 2, b_empty.version_vector()) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_interval_expired
+		errors.destroy_error(err)
+	}
+	assert a.delta_peer_watermark(r_b)!.ack_seq == 1
+
+	// Regression D2: plain historical ACK at seq=1 where a sibling reduction occurred + peer rollback
+	// to pre-reduction state ({R4:1 tomb, R3:1 live}, vv={R3:1, R4:1}) -> fallback full scan MUST
+	// still emit reduced key kk so phantom conflict clears!
+	mut rep_r := new_local_replica(r_r, cfg)!
+	mut rep_c := new_local_replica(r_c, cfg)!
+	mut a2 := new_local_replica(r_a, cfg)!
+	mut p2_old := new_local_replica(r_b, cfg)!
+	defer {
+		rep_r.destroy()
+		rep_c.destroy()
+		a2.destroy()
+		p2_old.destroy()
+	}
+	_ = rep_r.delete(kk, make_ts(100, 0, 4)!)!
+	_ = rep_c.put(kk, vc, make_ts(101, 0, 3)!)!
+	_ = a2.merge(&rep_r)!
+	_ = a2.merge(&rep_c)!
+	_ = p2_old.merge(&a2)!
+	assert a2.has_conflict(kk) && p2_old.has_conflict(kk)
+	a2.enable_delta_intervals(dcfg)!
+	a2.register_delta_peer(r_b, 0)!
+	_ = rep_r.gc_tombstones(rep_r.version_vector())!
+	_ = a2.merge(&rep_r)! // sibling reduction at seq=2 (enable seeded seq=1)!
+	red_seq := a2.delta_interval_stats()!.head_seq
+	_ = a2.put(k2, v2, make_ts(200, 0, 1)!)! // head advances past red_seq!
+	a2.ack_delta_peer(r_b, red_seq)! // plain historical ACK at red_seq -> ack_frontier_exact=false!
+	mut exp_fb := a2.export_changeset_for_peer_since(r_b, p2_old.version_vector())!
+	defer {
+		exp_fb.destroy()
+	}
+	_ = p2_old.apply_peer_delta(&exp_fb)!
+	assert !p2_old.has_conflict(kk)
+	n_kk, f_kk := p2_old.get_value_copy_into(kk, mut dst)!
+	assert f_kk && bytes_equal(dst[..n_kk], vc)
+}

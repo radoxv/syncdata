@@ -370,10 +370,19 @@ pub fn decode_rpc_message(raw []u8, max_nodes int, max_entries int, max_entry_by
 	match_idx := read_u64_le_at(raw, 72)
 	read_seq := read_u64_le_at(raw, 80)
 	entry_cnt := read_u32_le_at(raw, 88)
-	if entry_cnt > u32(max_entries) {
+	if u64(entry_cnt) > u64(max_entries) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'rpc entry count exceeds max_entries')
 	}
 	has_snap := (flags & u8(4)) != 0
+	if entry_cnt > 0 && kind != .append_entries {
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'non-append_entries rpc carries log entries')
+	}
+	if has_snap != (kind == .install_snapshot) {
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'rpc snapshot flag disagrees with rpc kind')
+	}
+	if u64(entry_cnt) > u64(raw.len - 96) / u64(21) {
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'rpc entry count exceeds remaining bytes')
+	}
 	mut ok := false
 	mut entries := []LogEntry{cap: int(entry_cnt)}
 	mut snap := ReplicaSnapshot{}
@@ -399,11 +408,11 @@ pub fn decode_rpc_message(raw []u8, max_nodes int, max_entries int, max_entry_by
 		e_term := read_u64_le_at(raw, off + 8)
 		e_kind := byte_to_entry_kind(raw[off + 16])!
 		e_len := read_u32_le_at(raw, off + 17)
-		if e_len > u32(max_entry_bytes) {
+		if u64(e_len) > u64(max_entry_bytes) {
 			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'rpc entry exceeds max_entry_bytes')
 		}
 		off += 21
-		if raw.len - off < int(e_len) {
+		if u64(e_len) > u64(raw.len - off) {
 			return errors.new_literal(err_corrupt_encoding, .corrupt, 'truncated rpc log entry payload')
 		}
 		entry := new_log_entry(e_idx, e_term, e_kind, raw[off..off + int(e_len)]) or {
@@ -419,7 +428,7 @@ pub fn decode_rpc_message(raw []u8, max_nodes int, max_entries int, max_entry_by
 		}
 		s_len := read_u32_le_at(raw, off)
 		off += 4
-		if s_len == 0 || s_len > u32(raw.len - off) {
+		if s_len == 0 || u64(s_len) > u64(raw.len - off) {
 			return errors.new_literal(err_corrupt_encoding, .corrupt, 'truncated rpc snapshot payload')
 		}
 		snap = decode_replica_snapshot(raw[off..off + int(s_len)], max_nodes, max_snapshot_bytes)!
@@ -554,6 +563,7 @@ mut:
 	election_target    int
 	heartbeat_elapsed  int
 	next_read_id       u64
+	term_min_read_id   u64
 	rng_box            &ReplicaRng = unsafe { nil }
 	log                ReplicatedLog
 	memb               Membership
@@ -926,6 +936,9 @@ fn (mut r RaftReplica) maybe_finalize_joint_config(cur_term u64) ! {
 		unsafe { payload.free() }
 	}
 	_ = c_new.encode_into(mut payload)!
+	if r.log.last_index() == max_u64 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'raft log index exhausted')
+	}
 	next_idx := r.log.last_index() + 1
 	mut entry := new_log_entry(next_idx, cur_term, .config_simple, payload)!
 	defer {
@@ -995,11 +1008,15 @@ fn (mut r RaftReplica) become_leader() ! {
 	r.leader_val = r.node_id_val
 	r.committed_cur_term = false
 	r.heartbeat_elapsed = 0
+	r.term_min_read_id = r.next_read_id
 	r.votes_granted.clear()
 	r.clear_pending_reads()
 	r.peers.clear()
 	r.rebuild_peers_from_membership()
 	cur_term := r.log.persisted_current_term()
+	if r.log.last_index() == max_u64 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'raft log index exhausted')
+	}
 	noop_idx := r.log.last_index() + 1
 	empty_p := []u8{}
 	mut noop_e := new_log_entry(noop_idx, cur_term, .noop, empty_p)!
@@ -1104,8 +1121,11 @@ fn (mut r RaftReplica) rebuild_membership_from_log() ! {
 }
 
 fn (mut r RaftReplica) record_read_ack(read_seq u64, from u64, term u64) {
+	if read_seq == 0 || read_seq < r.term_min_read_id || read_seq >= r.next_read_id {
+		return
+	}
 	for i in 0 .. r.pending_reads.len {
-		if r.pending_reads[i].read_id == read_seq && r.pending_reads[i].term == term {
+		if r.pending_reads[i].read_id <= read_seq && r.pending_reads[i].term == term {
 			mut seen := false
 			for a in r.pending_reads[i].acks {
 				if a == from {
@@ -1137,6 +1157,9 @@ pub fn (mut r RaftReplica) propose(cmd []u8) !u64 {
 	}
 	if r.outbound.len + r.peers.len > r.max_outbound_val {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'outbound rpc queue full')
+	}
+	if r.log.last_index() == max_u64 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'raft log index exhausted')
 	}
 	cur_term := r.log.persisted_current_term()
 	idx := r.log.last_index() + 1
@@ -1173,6 +1196,9 @@ pub fn (mut r RaftReplica) propose_membership_change(next_voters []u64) !u64 {
 	}
 	if r.outbound.len + r.peers.len > r.max_outbound_val {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'outbound rpc queue full')
+	}
+	if r.log.last_index() == max_u64 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'raft log index exhausted')
 	}
 	validate_voter_list(next_voters, r.max_nodes_val)!
 	mut joint_m := r.memb.begin_joint_change(next_voters)!
@@ -1246,6 +1272,9 @@ pub fn (mut r RaftReplica) request_read_index(ctx &bctx.Context) !u64 {
 	}
 	if r.outbound.len + r.peers.len > r.max_outbound_val {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'outbound rpc queue full')
+	}
+	if r.next_read_id == max_u64 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'read_id counter exhausted')
 	}
 	rid := r.next_read_id
 	r.next_read_id++
@@ -1364,9 +1393,72 @@ pub fn (mut r RaftReplica) tick_heartbeat() ! {
 	}
 }
 
-fn validate_membership_payload(data []u8, max_nodes int) ! {
+fn validate_membership_payload(data []u8, kind LogEntryKind, max_nodes int) ! {
 	mut valid_m := decode_membership(data, max_nodes)!
+	phase := valid_m.phase()
 	valid_m.destroy()
+	if (kind == .config_joint && phase != .joint) || (kind == .config_simple && phase != .simple) {
+		return errors.new_literal(err_invalid_membership, .invalid_input, 'membership phase disagrees with log entry kind')
+	}
+}
+
+fn (r &RaftReplica) prevalidate_inbound_rpc(msg &RpcMessage) ! {
+	match msg.kind {
+		.request_vote {
+			if r.outbound.len >= r.max_outbound_val {
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'outbound rpc queue full')
+			}
+		}
+		.append_entries {
+			if r.outbound.len >= r.max_outbound_val {
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'outbound rpc queue full')
+			}
+			if msg.entries.len > 0 {
+				if msg.prev_log_index == max_u64 {
+					return errors.new_literal(err_log_gap, .conflict, 'append_entries prev_log_index overflow')
+				}
+				mut expected_idx := msg.prev_log_index + 1
+				mut prev_e_term := msg.prev_log_term
+				for i in 0 .. msg.entries.len {
+					me := &msg.entries[i]
+					if !me.is_valid() || me.term_val > msg.term {
+						return errors.new_literal(err_invalid_input, .invalid_input, 'invalid append_entries entry or term exceeds rpc term')
+					}
+					if me.idx_val != expected_idx {
+						return errors.new_literal(err_log_gap, .conflict, 'non-contiguous entry index in append_entries')
+					}
+					if me.term_val < prev_e_term {
+						return errors.new_literal(err_term_regression, .conflict, 'term regression in append_entries batch')
+					}
+					if me.data.len > r.max_entry_bytes_val {
+						return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'append_entries entry exceeds max_entry_bytes')
+					}
+					if me.kind_val == .config_joint || me.kind_val == .config_simple {
+						validate_membership_payload(me.data, me.kind_val, r.max_nodes_val)!
+					}
+					if expected_idx == max_u64 && i + 1 < msg.entries.len {
+						return errors.new_literal(err_log_gap, .conflict, 'append_entries index overflow')
+					}
+					expected_idx++
+					prev_e_term = me.term_val
+				}
+			}
+		}
+		.install_snapshot {
+			if r.outbound.len >= r.max_outbound_val {
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'outbound rpc queue full')
+			}
+			if !msg.has_snapshot || !msg.snapshot.is_valid()
+				|| msg.snapshot.last_included_index() == max_u64 {
+				return errors.new_literal(err_snapshot_invalid, .invalid_input, 'install_snapshot requires a valid snapshot')
+			}
+			msg.snapshot.verify()!
+		}
+		.unset {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'unset rpc kind')
+		}
+		else {}
+	}
 }
 
 // step processes one inbound Sans-I/O Raft RpcMessage and updates r's state and outbound queue.
@@ -1379,6 +1471,7 @@ pub fn (mut r RaftReplica) step(msg &RpcMessage) ! {
 	if msg.to != r.node_id_val {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'rpc recipient does not match node_id')
 	}
+	r.prevalidate_inbound_rpc(msg)!
 	if msg.term > r.log.persisted_current_term() {
 		r.become_follower(msg.term, 0)!
 	}
@@ -1462,11 +1555,35 @@ pub fn (mut r RaftReplica) step(msg &RpcMessage) ! {
 				r.queue_outbound(resp)!
 				return
 			}
+			mut trunc_from := u64(0)
+			mut append_cnt := 0
 			for i in 0 .. msg.entries.len {
 				me := &msg.entries[i]
-				if me.kind_val == .config_joint || me.kind_val == .config_simple {
-					validate_membership_payload(me.data, r.max_nodes_val)!
+				if me.idx_val <= r.log.snapshot_index() {
+					if me.idx_val == r.log.snapshot_index() && me.term_val != r.log.snapshot_term() {
+						return errors.new_literal(err_committed_truncation, .conflict, 'append_entries conflicts with snapshot term')
+					}
+					continue
 				}
+				if trunc_from == 0 && me.idx_val <= r.log.last_index() {
+					ex_term := r.log.term_at(me.idx_val)!
+					if ex_term == me.term_val {
+						continue
+					}
+					if me.idx_val <= r.log.commit_index() {
+						return errors.new_literal(err_committed_truncation, .conflict, 'append_entries conflicts with committed log entry')
+					}
+					trunc_from = me.idx_val
+				}
+				append_cnt++
+			}
+			base_retained := if trunc_from > 0 {
+				int(trunc_from - r.log.snapshot_index() - 1)
+			} else {
+				r.log.entries.len
+			}
+			if base_retained + append_cnt > r.log.cfg.max_entries {
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'append_entries exceeds max_log_entries')
 			}
 			for i in 0 .. msg.entries.len {
 				me := &msg.entries[i]
@@ -1534,6 +1651,9 @@ pub fn (mut r RaftReplica) step(msg &RpcMessage) ! {
 				return
 			}
 			if msg.success {
+				if msg.match_index > r.log.last_index() {
+					return
+				}
 				if msg.match_index > r.peers[pi].match_index {
 					r.peers[pi].match_index = msg.match_index
 					r.peers[pi].next_index = msg.match_index + 1
@@ -1553,11 +1673,11 @@ pub fn (mut r RaftReplica) step(msg &RpcMessage) ! {
 					}
 				}
 				if cur_pi >= 0 && r.peers[cur_pi].next_index <= r.log.last_index() {
-					r.send_append_to_peer(cur_pi, msg.read_seq)!
+					r.send_append_to_peer(cur_pi, r.latest_unconfirmed_read_id())!
 				}
 			} else {
 				if r.peers[pi].next_index > 1 {
-					if msg.match_index + 1 < r.peers[pi].next_index {
+					if msg.match_index < max_u64 && msg.match_index + 1 < r.peers[pi].next_index {
 						r.peers[pi].next_index = msg.match_index + 1
 					} else {
 						r.peers[pi].next_index--
@@ -1566,7 +1686,7 @@ pub fn (mut r RaftReplica) step(msg &RpcMessage) ! {
 						r.peers[pi].next_index = 1
 					}
 				}
-				r.send_append_to_peer(pi, msg.read_seq)!
+				r.send_append_to_peer(pi, r.latest_unconfirmed_read_id())!
 			}
 		}
 		.install_snapshot {
@@ -1610,6 +1730,9 @@ pub fn (mut r RaftReplica) step(msg &RpcMessage) ! {
 		}
 		.install_snapshot_resp {
 			if r.role_val != .leader || msg.term != my_term {
+				return
+			}
+			if msg.match_index > r.log.last_index() {
 				return
 			}
 			for i in 0 .. r.peers.len {

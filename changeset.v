@@ -247,8 +247,13 @@ pub fn decode_changeset(raw []u8, limits ChangeSetLimits) !ChangeSet {
 	if u64(32) + u64(dom_len) + u64(ctx_sz) > u64(raw.len) {
 		return errors.new_literal(err_corrupt_encoding, .corrupt, 'truncated changeset domain or context')
 	}
-	if int(ent_cnt) > limits.max_entries {
+	if u64(ent_cnt) > u64(limits.max_entries) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'decoded changeset exceeds max_entries')
+	}
+	ctx_start := 32 + int(dom_len)
+	entries_start := ctx_start + int(ctx_sz)
+	if u64(ent_cnt) > u64(raw.len - entries_start) / u64(54) {
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'changeset entry count exceeds remaining bytes')
 	}
 	mut dom_buf := []u8{len: int(dom_len), cap: int(dom_len)}
 	for i in 0 .. int(dom_len) {
@@ -262,8 +267,7 @@ pub fn decode_changeset(raw []u8, limits ChangeSetLimits) !ChangeSet {
 			unsafe { domain.free() }
 		}
 	}
-	ctx_start := 32 + int(dom_len)
-	mut ctx := clock.decode_dotted_version_vector(raw[ctx_start..ctx_start + int(ctx_sz)],
+	mut ctx := clock.decode_dotted_version_vector(raw[ctx_start..entries_start],
 		clock.DotContextConfig{
 			max_replicas:     limits.max_replicas
 			max_pending_dots: limits.max_pending_dots
@@ -295,7 +299,7 @@ pub fn decode_changeset(raw []u8, limits ChangeSetLimits) !ChangeSet {
 			}
 		}
 	}
-	mut pos := ctx_start + int(ctx_sz)
+	mut pos := entries_start
 	for i in 0 .. int(ent_cnt) {
 		if u64(pos) + 53 > u64(raw.len) {
 			return errors.new_literal(err_corrupt_encoding, .corrupt, 'truncated changeset entry')
@@ -318,7 +322,7 @@ pub fn decode_changeset(raw []u8, limits ChangeSetLimits) !ChangeSet {
 		if klen == 0 || (is_tomb && vlen != 0) {
 			return errors.new_literal(err_corrupt_encoding, .corrupt, 'invalid key or tombstone value in changeset')
 		}
-		if int(klen) > limits.max_key_bytes || int(vlen) > limits.max_value_bytes {
+		if u64(klen) > u64(limits.max_key_bytes) || u64(vlen) > u64(limits.max_value_bytes) {
 			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'decoded changeset entry exceeds key/value limit')
 		}
 		if u64(pos) + u64(klen) + u64(vlen) > u64(raw.len) {
@@ -331,6 +335,9 @@ pub fn decode_changeset(raw []u8, limits ChangeSetLimits) !ChangeSet {
 		dot_rep := clock.new_replica_id(dot_rep_u64) or {
 			errors.destroy_error(err)
 			return errors.new_literal(err_corrupt_encoding, .corrupt, 'invalid entry dot replica in changeset')
+		}
+		if !e_orig.equal(dot_rep) {
+			return errors.new_literal(err_corrupt_encoding, .corrupt, 'changeset entry origin disagrees with dot replica')
 		}
 		dot := clock.new_dot(dot_rep, dot_cnt_u64) or {
 			errors.destroy_error(err)
@@ -345,7 +352,8 @@ pub fn decode_changeset(raw []u8, limits ChangeSetLimits) !ChangeSet {
 		pos += int(vlen)
 		if i > 0 {
 			kc := cmp_bytes(entries[i - 1].key, key)
-			if kc > 0 || (kc == 0 && entries[i - 1].dot.compare(dot) >= 0) {
+			if kc > 0 || (kc == 0 && (mode == .lww_hybrid_clock
+				|| entries[i - 1].dot.compare(dot) >= 0)) {
 				if key.cap > 0 {
 					unsafe { key.free() }
 				}
@@ -353,17 +361,6 @@ pub fn decode_changeset(raw []u8, limits ChangeSetLimits) !ChangeSet {
 					unsafe { val.free() }
 				}
 				return errors.new_literal(err_corrupt_encoding, .corrupt, 'unsorted or duplicate entry in changeset')
-			}
-			for j in 0 .. i {
-				if entries[j].dot.equal(dot) {
-					if key.cap > 0 {
-						unsafe { key.free() }
-					}
-					if val.cap > 0 {
-						unsafe { val.free() }
-					}
-					return errors.new_literal(err_corrupt_encoding, .corrupt, 'equivocating dot across entries in changeset')
-				}
 			}
 		}
 		entries[i] = DeltaEntry{
@@ -378,6 +375,35 @@ pub fn decode_changeset(raw []u8, limits ChangeSetLimits) !ChangeSet {
 	}
 	if pos != raw.len {
 		return errors.new_literal(err_corrupt_encoding, .corrupt, 'trailing bytes in changeset encoding')
+	}
+	if built >= 2 {
+		mut dots := []clock.Dot{len: built, cap: built}
+		defer {
+			if dots.cap > 0 {
+				unsafe { dots.free() }
+			}
+		}
+		for i in 0 .. built {
+			dots[i] = entries[i].dot
+		}
+		mut start := built / 2 - 1
+		for start >= 0 {
+			sift_down_dots(mut dots, start, built)
+			start--
+		}
+		mut end := built - 1
+		for end > 0 {
+			tmp := dots[0]
+			dots[0] = dots[end]
+			dots[end] = tmp
+			sift_down_dots(mut dots, 0, end)
+			end--
+		}
+		for i in 1 .. built {
+			if dots[i - 1].equal(dots[i]) {
+				return errors.new_literal(err_corrupt_encoding, .corrupt, 'equivocating dot across entries in changeset')
+			}
+		}
 	}
 	ok = true
 	return ChangeSet{
