@@ -1364,3 +1364,519 @@ fn test_snapshot_compaction_reclaims_journal_space() ! {
 	assert rec.persisted_voted_for() == 2
 	assert rec.snapshot_index() == idx
 }
+
+fn elect_leader_pair(mut n1 RaftReplica, mut n2 RaftReplica) ! {
+	for _ in 0 .. 8 {
+		n1.tick_election()!
+		if n1.status().role == .candidate {
+			break
+		}
+	}
+	for {
+		mut m, ok := n1.pop_outbound()!
+		if !ok {
+			break
+		}
+		if m.to == 2 {
+			n2.step(&m)!
+		}
+		m.destroy()
+	}
+	for {
+		mut m, ok := n2.pop_outbound()!
+		if !ok {
+			break
+		}
+		n1.step(&m)!
+		m.destroy()
+	}
+	assert n1.status().role == .leader
+	// Commit .noop via n2 so committed_cur_term == true.
+	for {
+		mut m, ok := n1.pop_outbound()!
+		if !ok {
+			break
+		}
+		if m.to == 2 {
+			n2.step(&m)!
+		}
+		m.destroy()
+	}
+	for {
+		mut m, ok := n2.pop_outbound()!
+		if !ok {
+			break
+		}
+		n1.step(&m)!
+		m.destroy()
+	}
+	for {
+		mut ce, ok := n1.next_committed_entry()!
+		if !ok {
+			break
+		}
+		n1.ack_applied(ce.index())!
+		ce.destroy()
+	}
+}
+
+fn test_raft_read_index_concurrent_dropped_heartbeat_no_starvation() ! {
+	voters := [u64(1), 2, 3]
+	defer {
+		unsafe { voters.free() }
+	}
+	mut n1 := new_raft_replica(unit_replica_cfg(1, voters, 11, 4))!
+	mut n2 := new_raft_replica(unit_replica_cfg(2, voters, 22, 4))!
+	defer {
+		n1.destroy()
+		n2.destroy()
+	}
+	elect_leader_pair(mut n1, mut n2)!
+	ctx := bctx.background()
+
+	// Start ReadIndex #1 and DROP all its outbound heartbeats!
+	rid1 := n1.request_read_index(&ctx)!
+	for {
+		mut m, ok := n1.pop_outbound()!
+		if !ok {
+			break
+		}
+		m.destroy()
+	}
+
+	// Start ReadIndex #2 and deliver its heartbeats to n2 -> n2 replies with read_seq == rid2!
+	rid2 := n1.request_read_index(&ctx)!
+	for {
+		mut m, ok := n1.pop_outbound()!
+		if !ok {
+			break
+		}
+		if m.to == 2 {
+			n2.step(&m)!
+		}
+		m.destroy()
+	}
+	for {
+		mut m, ok := n2.pop_outbound()!
+		if !ok {
+			break
+		}
+		n1.step(&m)!
+		m.destroy()
+	}
+
+	// Regression R1: Quorum heartbeat confirmation for rid2 in the same term proves
+	// leadership at >= rid1's start time, so rid1 MUST NOT starve!
+	res1 := n1.complete_read(rid1, .leader_linearizable_read_index)!
+	assert res1.is_linearizable
+	res2 := n1.complete_read(rid2, .leader_linearizable_read_index)!
+	assert res2.is_linearizable
+
+	// Regression R1b (Adv-H7): forged future read_seq >= next_read_id MUST NOT confirm pending ReadIndex!
+	rid3 := n1.request_read_index(&ctx)!
+	for {
+		mut m, ok := n1.pop_outbound()!
+		if !ok {
+			break
+		}
+		m.destroy()
+	}
+	mut forged_rseq := RpcMessage{
+		kind:        .append_entries_resp
+		from:        2
+		to:          1
+		term:        n1.status().current_term
+		match_index: n1.status().last_log_index
+		read_seq:    max_u64
+		success:     true
+		initialized: true
+	}
+	defer {
+		forged_rseq.destroy()
+	}
+	n1.step(&forged_rseq)!
+	if _ := n1.complete_read(rid3, .leader_linearizable_read_index) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_read_not_confirmed
+		errors.destroy_error(err)
+	}
+}
+
+fn assert_install_snapshot_true(mut log ReplicatedLog, snap &ReplicaSnapshot) ! {
+	inst := log.install_snapshot(snap)!
+	assert inst
+}
+
+fn test_raft_append_entries_malformed_atomicity_and_match_index_bounds() ! {
+	voters := [u64(1), 2, 3]
+	p := [u8(`o`), `k`]
+	defer {
+		unsafe {
+			voters.free()
+			p.free()
+		}
+	}
+	mut n1 := new_raft_replica(unit_replica_cfg(1, voters, 11, 4))!
+	mut n2 := new_raft_replica(unit_replica_cfg(2, voters, 22, 4))!
+	defer {
+		n1.destroy()
+		n2.destroy()
+	}
+	elect_leader_pair(mut n1, mut n2)!
+	term := n1.status().current_term
+
+	// 1. Follower n2 has [1:t1]. Send malformed AppendEntries with gap [idx=2, idx=4] ->
+	// MUST fail atomically leaving n2.last_log_index == 1!
+	mut ae_gap := RpcMessage{
+		kind:           .append_entries
+		from:           1
+		to:             2
+		term:           term
+		prev_log_index: 1
+		prev_log_term:  term
+		leader_commit:  4
+		entries:        []LogEntry{cap: 2}
+		initialized:    true
+	}
+	defer {
+		ae_gap.destroy()
+	}
+	push_log_entry(mut ae_gap.entries, new_log_entry(2, term, .command, p)!)
+	push_log_entry(mut ae_gap.entries, new_log_entry(4, term, .command, p)!)
+	if _ := n2.step(&ae_gap) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_log_gap
+		errors.destroy_error(err)
+	}
+	assert n2.status().last_log_index == 1
+
+	// 2. Entry with term > msg.term MUST be rejected atomically!
+	mut ae_fut := RpcMessage{
+		kind:           .append_entries
+		from:           1
+		to:             2
+		term:           term
+		prev_log_index: 1
+		prev_log_term:  term
+		leader_commit:  0
+		entries:        []LogEntry{cap: 1}
+		initialized:    true
+	}
+	defer {
+		ae_fut.destroy()
+	}
+	push_log_entry(mut ae_fut.entries, new_log_entry(2, term + 5, .command, p)!)
+	if _ := n2.step(&ae_fut) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	assert n2.status().last_log_index == 1
+
+	// 2b (Adv-H1): malformed higher-term AppendEntries MUST NOT step down leader or persist term!
+	mut ae_hi_bad := RpcMessage{
+		kind:           .append_entries
+		from:           2
+		to:             1
+		term:           term + 10
+		prev_log_index: 1
+		prev_log_term:  term
+		leader_commit:  0
+		entries:        []LogEntry{cap: 1}
+		initialized:    true
+	}
+	defer {
+		ae_hi_bad.destroy()
+	}
+	push_log_entry(mut ae_hi_bad.entries, new_log_entry(5, term + 10, .command, p)!)
+	if _ := n1.step(&ae_hi_bad) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_log_gap
+		errors.destroy_error(err)
+	}
+	assert n1.status().role == .leader && n1.status().current_term == term
+
+	// 2c (Adv-H6): config_simple entry carrying a .joint membership payload MUST be rejected!
+	v_ja := [u64(1), 2, 3]
+	v_jb := [u64(2), 3, 4]
+	defer {
+		unsafe {
+			v_ja.free()
+			v_jb.free()
+		}
+	}
+	mut ma := new_membership(v_ja, 4)!
+	defer {
+		ma.destroy()
+	}
+	mut mj := ma.begin_joint_change(v_jb)!
+	defer {
+		mj.destroy()
+	}
+	mut mj_enc := []u8{len: mj.encoded_size(), cap: mj.encoded_size()}
+	defer {
+		unsafe { mj_enc.free() }
+	}
+	_ = mj.encode_into(mut mj_enc)!
+	mut ae_phase_bad := RpcMessage{
+		kind:           .append_entries
+		from:           1
+		to:             2
+		term:           term
+		prev_log_index: 1
+		prev_log_term:  term
+		leader_commit:  0
+		entries:        []LogEntry{cap: 1}
+		initialized:    true
+	}
+	defer {
+		ae_phase_bad.destroy()
+	}
+	push_log_entry(mut ae_phase_bad.entries, new_log_entry(2, term, .config_simple, mj_enc)!)
+	if _ := n2.step(&ae_phase_bad) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_membership
+		errors.destroy_error(err)
+	}
+	assert n2.status().last_log_index == 1
+
+	// 2d (Adv-H8): max_u64 index rejected in new_log_entry and new_replica_snapshot!
+	if mut bad_e := new_log_entry(max_u64, 1, .command, p) {
+		bad_e.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_input
+		errors.destroy_error(err)
+	}
+	if mut bad_s := new_replica_snapshot(max_u64, 1, &ma, p, 1024) {
+		bad_s.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_snapshot_invalid
+		errors.destroy_error(err)
+	}
+
+	// 3. Leader proposes index 2 (uncommitted). Bogus append_entries_resp with match_index == max_u64
+	// MUST NOT commit index 2 or wrap next_index to 0!
+	_ = n1.propose(p)!
+	for {
+		mut m, ok := n1.pop_outbound()!
+		if !ok {
+			break
+		}
+		m.destroy()
+	}
+	assert n1.status().commit_index == 1 && n1.status().last_log_index == 2
+	mut bogus_aer := RpcMessage{
+		kind:        .append_entries_resp
+		from:        2
+		to:          1
+		term:        term
+		match_index: max_u64
+		success:     true
+		initialized: true
+	}
+	defer {
+		bogus_aer.destroy()
+	}
+	n1.step(&bogus_aer)!
+	assert n1.status().commit_index == 1
+
+	mut bogus_isr := RpcMessage{
+		kind:        .install_snapshot_resp
+		from:        2
+		to:          1
+		term:        term
+		match_index: max_u64
+		initialized: true
+	}
+	defer {
+		bogus_isr.destroy()
+	}
+	n1.step(&bogus_isr)!
+	assert n1.status().commit_index == 1
+
+	// 4 (Rev-H1): Raft §6 voter swap at capacity (max_nodes=3, [1,2,3] -> [2,3,4], union=4)
+	// MUST succeed for begin_joint_change, decode_membership, AND ReplicatedLog.install_snapshot!
+	mut m3 := new_membership(v_ja, 3)!
+	defer {
+		m3.destroy()
+	}
+	mut jm3 := m3.begin_joint_change(v_jb)!
+	defer {
+		jm3.destroy()
+	}
+	assert jm3.voter_count() == 4
+	mut jm3_buf := []u8{len: jm3.encoded_size(), cap: jm3.encoded_size()}
+	defer {
+		unsafe { jm3_buf.free() }
+	}
+	_ = jm3.encode_into(mut jm3_buf)!
+	mut jm3_dec := decode_membership(jm3_buf, 3)!
+	defer {
+		jm3_dec.destroy()
+	}
+	assert jm3_dec.phase() == .joint && jm3_dec.voter_count() == 4
+	mut snap_jm3 := new_replica_snapshot(2, 1, &jm3, p, 1024)!
+	defer {
+		snap_jm3.destroy()
+	}
+	mut log_m3 := open_replicated_log_memory(ReplicatedLogConfig{
+		max_entries:        16
+		max_entry_bytes:    256
+		max_nodes:          3
+		max_snapshot_bytes: 1024
+		journal:            unit_journal_cfg()
+	})!
+	defer {
+		log_m3.destroy()
+	}
+	assert_install_snapshot_true(mut log_m3, &snap_jm3)!
+	assert log_m3.snapshot_index() == 2
+}
+
+struct RaftFuzzRng {
+mut:
+	state u64
+}
+
+fn (mut r RaftFuzzRng) next() u64 {
+	mut x := r.state
+	x ^= x << 13
+	x ^= x >> 7
+	x ^= x << 17
+	r.state = x
+	return x
+}
+
+fn test_rpc_wire_untrusted_randomized_property() ! {
+	p := [u8(`r`), `p`, `c`]
+	defer {
+		unsafe { p.free() }
+	}
+	mut msg := RpcMessage{
+		kind:           .append_entries
+		from:           1
+		to:             2
+		term:           1
+		prev_log_index: 0
+		prev_log_term:  0
+		leader_commit:  0
+		entries:        []LogEntry{cap: 1}
+		initialized:    true
+	}
+	defer {
+		msg.destroy()
+	}
+	push_log_entry(mut msg.entries, new_log_entry(1, 1, .command, p)!)
+	sz := msg.encoded_size()
+	mut raw := []u8{len: sz, cap: sz}
+	defer {
+		unsafe { raw.free() }
+	}
+	_ = msg.encode_into(mut raw)!
+
+	// 1. Pre-allocation amplification bomb with valid recomputed CRC32C rejected cleanly!
+	mut bomb := []u8{len: 96, cap: 96}
+	defer {
+		unsafe { bomb.free() }
+	}
+	for i in 0 .. 96 {
+		bomb[i] = raw[i]
+	}
+	write_u32_le_at(mut bomb, 88, u32(100_000))
+	write_u32_le_at(mut bomb, 92, compute_rpc_crc32c(bomb))
+	if mut bad := decode_rpc_message(bomb, 8, 200_000, 512, 4096) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_encoding
+		errors.destroy_error(err)
+	}
+
+	// 2. Kind vs payload invariant: install_snapshot with has_snapshot=false rejected!
+	mut bad_is := []u8{len: 96, cap: 96}
+	defer {
+		unsafe { bad_is.free() }
+	}
+	for i in 0 .. 96 {
+		bad_is[i] = raw[i]
+	}
+	bad_is[4] = rpc_kind_to_byte(.install_snapshot)
+	bad_is[5] = 0 // has_snapshot = false!
+	write_u32_le_at(mut bad_is, 88, u32(0))
+	write_u32_le_at(mut bad_is, 92, compute_rpc_crc32c(bad_is))
+	if mut bad := decode_rpc_message(bad_is, 8, 16, 512, 4096) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_encoding
+		errors.destroy_error(err)
+	}
+
+	// 3. Kind vs payload invariant: request_vote carrying entries rejected!
+	mut bad_rv := clone_bytes_exact(raw)
+	defer {
+		unsafe { bad_rv.free() }
+	}
+	bad_rv[4] = rpc_kind_to_byte(.request_vote)
+	write_u32_le_at(mut bad_rv, 92, compute_rpc_crc32c(bad_rv))
+	if mut bad := decode_rpc_message(bad_rv, 8, 16, 512, 4096) {
+		bad.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_corrupt_encoding
+		errors.destroy_error(err)
+	}
+
+	// 4. Exhaustive truncation + randomized bit flips (both invalid CRC and recomputed-CRC mutations).
+	for trunc_len in 0 .. sz {
+		if mut d := decode_rpc_message(raw[..trunc_len], 8, 16, 512, 4096) {
+			d.destroy()
+			assert false
+		} else {
+			errors.destroy_error(err)
+		}
+	}
+	mut rng := RaftFuzzRng{
+		state: 0xabcdef0123456789
+	}
+	mut scratch := []u8{len: sz, cap: sz}
+	defer {
+		unsafe { scratch.free() }
+	}
+	for iter in 0 .. 150 {
+		for j in 0 .. sz {
+			scratch[j] = raw[j]
+		}
+		flips := int(rng.next() % 3) + 1
+		for _ in 0 .. flips {
+			idx := int(rng.next() % u64(sz))
+			mask := u8(1 << (rng.next() & 7))
+			scratch[idx] ^= mask
+		}
+		if iter % 2 == 0 {
+			// Also test valid-CRC mutated frames so payload validators are exercised!
+			write_u32_le_at(mut scratch, 92, compute_rpc_crc32c(scratch))
+		}
+		if mut d := decode_rpc_message(scratch, 8, 16, 512, 4096) {
+			assert d.is_valid()
+			mut reenc := []u8{len: d.encoded_size(), cap: d.encoded_size()}
+			_ = d.encode_into(mut reenc) or {
+				unsafe { reenc.free() }
+				d.destroy()
+				return err
+			}
+			assert bytes_equal(reenc, scratch)
+			unsafe { reenc.free() }
+			d.destroy()
+		} else {
+			errors.destroy_error(err)
+		}
+	}
+}

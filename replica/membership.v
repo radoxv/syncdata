@@ -387,13 +387,13 @@ pub fn decode_membership(raw []u8, max_nodes int) !Membership {
 	}
 	old_len := read_u32_le_at(raw, 8)
 	new_len := read_u32_le_at(raw, 12)
-	if old_len == 0 || old_len > u32(max_nodes) {
+	if old_len == 0 || u64(old_len) > u64(max_nodes) {
 		return errors.new_literal(err_corrupt_encoding, .corrupt, 'invalid membership old_len')
 	}
 	if phase_b == 1 && new_len != 0 {
 		return errors.new_literal(err_corrupt_encoding, .corrupt, 'simple membership must have new_len == 0')
 	}
-	if phase_b == 2 && (new_len == 0 || new_len > u32(max_nodes)) {
+	if phase_b == 2 && (new_len == 0 || u64(new_len) > u64(max_nodes)) {
 		return errors.new_literal(err_corrupt_encoding, .corrupt, 'invalid joint membership new_len')
 	}
 	expected := u64(16) + (u64(old_len) + u64(new_len)) * u64(8)

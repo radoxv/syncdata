@@ -488,3 +488,143 @@ fn test_dvv_compaction_bounds_and_decode_tamper() ! {
 		assert_err_code(err, err_corrupt_encoding)
 	}
 }
+
+struct ClockFuzzRng {
+mut:
+	state u64
+}
+
+fn (mut r ClockFuzzRng) next() u64 {
+	mut x := r.state
+	x ^= x << 13
+	x ^= x >> 7
+	x ^= x << 17
+	r.state = x
+	return x
+}
+
+fn test_clock_wire_u64_limits_and_untrusted_property() ! {
+	r1 := new_replica_id(1)!
+	r2 := new_replica_id(2)!
+
+	// Regression: limits > max_u32 (and near max_int) must NOT truncate via u32(limit) == 0
+	// or overflow signed int in clock_codec_limits!
+	wide_limit := if sizeof(int) > 4 { max_int } else { max_i32 }
+	vc_big_cfg := VectorClockConfig{
+		max_replicas: wide_limit
+		max_counter:  1000
+	}
+	mut vc := new_vector_clock(vc_big_cfg)!
+	defer {
+		vc.destroy()
+	}
+	_ = vc.increment(r1)!
+	_ = vc.increment(r2)!
+	vc_sz := vc.encoded_size()
+	mut vc_raw := []u8{len: vc_sz, cap: vc_sz}
+	defer {
+		unsafe { vc_raw.free() }
+	}
+	_ = vc.encode_into(mut vc_raw)!
+	mut vc_dec := decode_vector_clock(vc_raw, vc_big_cfg)!
+	defer {
+		vc_dec.destroy()
+	}
+	assert vc_dec.compare(&vc)! == .equal
+
+	dvv_big_cfg := DotContextConfig{
+		max_replicas:     wide_limit
+		max_pending_dots: wide_limit
+		max_counter:      1000
+	}
+	mut dvv := new_dotted_version_vector(dvv_big_cfg)!
+	defer {
+		dvv.destroy()
+	}
+	dvv.observe(new_dot(r1, 1)!)!
+	dvv.observe(new_dot(r2, 3)!)!
+	dvv_sz := dvv.encoded_size()
+	mut dvv_raw := []u8{len: dvv_sz, cap: dvv_sz}
+	defer {
+		unsafe { dvv_raw.free() }
+	}
+	_ = dvv.encode_into(mut dvv_raw)!
+	mut dvv_dec := decode_dotted_version_vector(dvv_raw, dvv_big_cfg)!
+	defer {
+		dvv_dec.destroy()
+	}
+	assert dvv_dec.compare(&dvv)! == .equal
+
+	// Exhaustive truncation + randomized bit-flip fuzzing on SVC1 & SDV1 frames (0 panics, 0 leaks).
+	vc_lim := VectorClockConfig{
+		max_replicas: 16
+		max_counter:  1000
+	}
+	dvv_lim := DotContextConfig{
+		max_replicas:     16
+		max_pending_dots: 16
+		max_counter:      1000
+	}
+	for trunc_len in 0 .. vc_sz {
+		if mut d := decode_vector_clock(vc_raw[..trunc_len], vc_lim) {
+			d.destroy()
+			assert false
+		} else {
+			errors.destroy_error(err)
+		}
+	}
+	for trunc_len in 0 .. dvv_sz {
+		if mut d := decode_dotted_version_vector(dvv_raw[..trunc_len], dvv_lim) {
+			d.destroy()
+			assert false
+		} else {
+			errors.destroy_error(err)
+		}
+	}
+
+	mut rng := ClockFuzzRng{
+		state: 0x51a9c3e701234567
+	}
+	mut scratch_vc := []u8{len: vc_sz, cap: vc_sz}
+	mut scratch_dvv := []u8{len: dvv_sz, cap: dvv_sz}
+	defer {
+		unsafe {
+			scratch_vc.free()
+			scratch_dvv.free()
+		}
+	}
+	for _ in 0 .. 120 {
+		for j in 0 .. vc_sz {
+			scratch_vc[j] = vc_raw[j]
+		}
+		flips := int(rng.next() % 3) + 1
+		for _ in 0 .. flips {
+			idx := int(rng.next() % u64(vc_sz))
+			mask := u8(1 << (rng.next() & 7))
+			scratch_vc[idx] ^= mask
+		}
+		if mut d := decode_vector_clock(scratch_vc, vc_lim) {
+			assert d.len() <= vc_lim.max_replicas
+			d.destroy()
+		} else {
+			errors.destroy_error(err)
+		}
+
+		for j in 0 .. dvv_sz {
+			scratch_dvv[j] = dvv_raw[j]
+		}
+		dflips := int(rng.next() % 3) + 1
+		for _ in 0 .. dflips {
+			idx := int(rng.next() % u64(dvv_sz))
+			mask := u8(1 << (rng.next() & 7))
+			scratch_dvv[idx] ^= mask
+		}
+		if mut d := decode_dotted_version_vector(scratch_dvv, dvv_lim) {
+			assert d.replica_count() <= dvv_lim.max_replicas
+			assert d.pending_dot_count() <= dvv_lim.max_pending_dots
+			d.destroy()
+		} else {
+			errors.destroy_error(err)
+		}
+	}
+}

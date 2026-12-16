@@ -6,6 +6,7 @@
 module syncdata
 
 import base.errors
+import memory
 import sync
 import syncdata.clock
 import syncdata.merkle
@@ -1214,6 +1215,7 @@ fn (mut r LocalReplica) merge_raw_state(remote_id clock.ReplicaId, remote_entrie
 	ms.tmp_dvv.merge(remote_dvv) or { return map_clock_err(err) }
 	ms.tmp_vv = r.vv.clone() or { return map_clock_err(err) }
 	ms.tmp_vv.merge(remote_vv) or { return map_clock_err(err) }
+	lr_sync_vv_from_dvv(mut ms.tmp_vv, &ms.tmp_dvv)!
 	ms.tmp_gc_horizon = r.gc_horizon_val.clone() or { return map_clock_err(err) }
 	ms.tmp_has_gc = r.has_gc
 	if remote_has_gc {
@@ -2183,7 +2185,27 @@ pub fn (r &LocalReplica) build_merkle_tree() !merkle.MerkleTree {
 	if !r.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized local replica')
 	}
-	max_val_b := r.max_value_bytes_val * r.max_siblings_val + 64 * r.max_siblings_val + 16
+	sib_u64 := u64(r.max_siblings_val)
+	val_prod := memory.checked_mul_u64(u64(r.max_value_bytes_val), sib_u64) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'merkle max_value_bytes calculation overflow')
+	}
+	hdr_prod := memory.checked_mul_u64(u64(64), sib_u64) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'merkle max_value_bytes calculation overflow')
+	}
+	sum1 := memory.checked_add_u64(val_prod, hdr_prod) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'merkle max_value_bytes calculation overflow')
+	}
+	total_val_b := memory.checked_add_u64(sum1, u64(16)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'merkle max_value_bytes calculation overflow')
+	}
+	if total_val_b > u64(max_i32) {
+		return errors.new_literal(err_overflow, .invalid_input, 'merkle max_value_bytes exceeds i32')
+	}
+	max_val_b := int(total_val_b)
 	mut tree := merkle.new_merkle_tree(merkle.MerkleTreeConfig{
 		schema_version:  r.schema_val
 		domain_tag:      r.domain_owned

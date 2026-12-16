@@ -1439,10 +1439,14 @@ pub fn decode_orset(raw []u8, cfg OrSetConfig) !OrSet {
 	if u64(24) + u64(ctx_sz) > u64(raw.len) {
 		return errors.new_literal(err_corrupt_encoding, .corrupt, 'truncated orset context')
 	}
-	if int(tag_cnt) > cfg.max_tags {
+	if u64(tag_cnt) > u64(cfg.max_tags) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'decoded orset exceeds max_tags')
 	}
-	mut ctx := clock.decode_dotted_version_vector(raw[24..24 + int(ctx_sz)], clock.DotContextConfig{
+	tags_start := 24 + int(ctx_sz)
+	if u64(tag_cnt) > u64(raw.len - tags_start) / u64(21) {
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'orset tag count exceeds remaining bytes')
+	}
+	mut ctx := clock.decode_dotted_version_vector(raw[24..tags_start], clock.DotContextConfig{
 		max_replicas:     cfg.max_replicas
 		max_pending_dots: cfg.max_pending_dots
 		max_counter:      cfg.max_counter
@@ -1484,7 +1488,7 @@ pub fn decode_orset(raw []u8, cfg OrSetConfig) !OrSet {
 		if elen == 0 || u64(elen) > u64(raw.len - pos) {
 			return errors.new_literal(err_corrupt_encoding, .corrupt, 'invalid orset element length')
 		}
-		if int(elen) > cfg.max_element_bytes {
+		if u64(elen) > u64(cfg.max_element_bytes) {
 			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'decoded orset element exceeds max_element_bytes')
 		}
 		rep := clock.new_replica_id(rep_u64) or {
@@ -1954,10 +1958,14 @@ pub fn decode_mv_register(raw []u8, cfg MvRegisterConfig) !MvRegister {
 	if u64(16) + u64(ctx_sz) > u64(raw.len) {
 		return errors.new_literal(err_corrupt_encoding, .corrupt, 'truncated mvregister context')
 	}
-	if int(sib_cnt) > cfg.max_siblings {
+	if u64(sib_cnt) > u64(cfg.max_siblings) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'decoded mvregister exceeds max_siblings')
 	}
-	mut ctx := clock.decode_dotted_version_vector(raw[16..16 + int(ctx_sz)], clock.DotContextConfig{
+	sibs_start := 16 + int(ctx_sz)
+	if u64(sib_cnt) > u64(raw.len - sibs_start) / u64(49) {
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'mvregister sibling count exceeds remaining bytes')
+	}
+	mut ctx := clock.decode_dotted_version_vector(raw[16..sibs_start], clock.DotContextConfig{
 		max_replicas:     cfg.max_replicas
 		max_pending_dots: cfg.max_pending_dots
 		max_counter:      cfg.max_counter
@@ -2011,7 +2019,7 @@ pub fn decode_mv_register(raw []u8, cfg MvRegisterConfig) !MvRegister {
 		if u64(vlen) > u64(raw.len - pos) {
 			return errors.new_literal(err_corrupt_encoding, .corrupt, 'truncated mvregister sibling value')
 		}
-		if int(vlen) > cfg.max_value_bytes {
+		if u64(vlen) > u64(cfg.max_value_bytes) {
 			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'decoded mvregister value exceeds max_value_bytes')
 		}
 		origin := clock.new_replica_id(orig_u64) or {
@@ -2021,6 +2029,9 @@ pub fn decode_mv_register(raw []u8, cfg MvRegisterConfig) !MvRegister {
 		dot_rep := clock.new_replica_id(dot_rep_u64) or {
 			errors.destroy_error(err)
 			return errors.new_literal(err_corrupt_encoding, .corrupt, 'invalid dot replica in mvregister')
+		}
+		if !origin.equal(dot_rep) {
+			return errors.new_literal(err_corrupt_encoding, .corrupt, 'mvregister sibling origin disagrees with dot replica')
 		}
 		dot := clock.new_dot(dot_rep, dot_cnt_u64) or {
 			errors.destroy_error(err)

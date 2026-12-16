@@ -731,7 +731,7 @@ pub fn decode_vector_clock(raw []u8, cfg VectorClockConfig) !VectorClock {
 	if raw.len < 12 {
 		return errors.new_literal(err_corrupt_encoding, .corrupt, 'truncated vector clock encoding')
 	}
-	mut r := codec.new_reader(raw, .little, clock_codec_limits(u64(raw.len), cfg.max_replicas + 4)) or {
+	mut r := codec.new_reader(raw, .little, clock_codec_limits(u64(raw.len), raw.len / 16 + 4)) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_corrupt_encoding, .corrupt, 'invalid vector clock encoding')
 	}
@@ -747,7 +747,7 @@ pub fn decode_vector_clock(raw []u8, cfg VectorClockConfig) !VectorClock {
 	if flags != 0 {
 		return errors.new_literal(err_corrupt_encoding, .corrupt, 'non-zero vector clock flags')
 	}
-	if count > u32(cfg.max_replicas) {
+	if u64(count) > u64(cfg.max_replicas) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'decoded vector clock exceeds max_replicas')
 	}
 	entry_bytes := memory.checked_mul_u64(u64(count), 16) or {

@@ -956,6 +956,12 @@ fn (mut b DeltaIntervalBuffer) register_peer_internal(peer clock.ReplicaId, init
 		has_f = false
 		f_exact = true
 	} else if has_explicit_vv {
+		if initial_ack_seq == b.head_seq_val && b.has_head_vv {
+			h_dom := explicit_vv.dominates(&b.head_vv) or { return map_clock_err(err) }
+			if !h_dom {
+				return errors.new_literal(err_interval_expired, .conflict, 'peer version vector does not dominate head frontier for initial ack_seq')
+			}
+		}
 		f_vv = explicit_vv.clone() or { return map_clock_err(err) }
 		has_f = true
 		f_exact = true
@@ -1060,13 +1066,29 @@ fn (mut b DeltaIntervalBuffer) ack_peer_internal(peer clock.ReplicaId, seq u64, 
 	mut update_f := false
 	mut new_exact := b.peers[idx].ack_frontier_exact
 	if has_explicit_vv {
-		new_f = explicit_vv.clone() or { return map_clock_err(err) }
 		if b.peers[idx].has_frontier {
-			new_f.merge(&b.peers[idx].ack_frontier) or {
-				new_f.destroy()
+			f_dom := explicit_vv.dominates(&b.peers[idx].ack_frontier) or {
 				return map_clock_err(err)
 			}
+			if !f_dom {
+				if seq == b.peers[idx].ack_seq && b.peers[idx].ack_frontier_exact {
+					rev_dom := b.peers[idx].ack_frontier.dominates(explicit_vv) or {
+						return map_clock_err(err)
+					}
+					if rev_dom {
+						return
+					}
+				}
+				return errors.new_literal(err_interval_expired, .conflict, 'peer version vector regressed below acknowledged causal frontier; resync required')
+			}
 		}
+		if seq == b.head_seq_val && b.has_head_vv {
+			h_dom := explicit_vv.dominates(&b.head_vv) or { return map_clock_err(err) }
+			if !h_dom {
+				return errors.new_literal(err_interval_expired, .conflict, 'peer version vector does not dominate head frontier for acknowledged seq')
+			}
+		}
+		new_f = explicit_vv.clone() or { return map_clock_err(err) }
 		update_f = true
 		new_exact = true
 	} else if seq > b.peers[idx].ack_seq {
@@ -1146,6 +1168,12 @@ fn (mut b DeltaIntervalBuffer) reset_peer_internal(peer clock.ReplicaId, new_ack
 		has_f = false
 		f_exact = true
 	} else if has_explicit_vv {
+		if new_ack_seq == b.head_seq_val && b.has_head_vv {
+			h_dom := explicit_vv.dominates(&b.head_vv) or { return map_clock_err(err) }
+			if !h_dom {
+				return errors.new_literal(err_interval_expired, .conflict, 'peer version vector does not dominate head frontier for reset ack_seq')
+			}
+		}
 		f_vv = explicit_vv.clone() or { return map_clock_err(err) }
 		has_f = true
 		f_exact = true
@@ -1455,8 +1483,10 @@ pub fn (mut r LocalReplica) ack_delta_peer(peer clock.ReplicaId, seq u64) ! {
 }
 
 // ack_delta_peer_with_vv verifies expected_incarnation (rejecting delayed pre-reset ACKs with
-// err_generation_mismatch), monotonically advances peer's ack_seq to seq, and merges peer_vv
-// as an exact causal acknowledgment frontier covering all local and relayed origins.
+// err_generation_mismatch), validates monotonic causal frontier dominance (rejecting regressed
+// or non-dominating peer_vv with err_interval_expired while treating older reordered duplicates
+// at the same seq as idempotent no-ops), monotonically advances peer's ack_seq to seq, and
+// records peer_vv as an exact causal acknowledgment frontier covering all local and relayed origins.
 pub fn (mut r LocalReplica) ack_delta_peer_with_vv(peer clock.ReplicaId, seq u64, expected_incarnation u64, peer_vv &clock.VectorClock) ! {
 	if !r.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized local replica')
@@ -1517,7 +1547,6 @@ pub fn (mut r LocalReplica) compact_delta_intervals() !int {
 
 fn (r &LocalReplica) build_full_vv_peer_export(slot &DeltaPeerSlot, peer_vv &clock.VectorClock) !PeerDeltaExport {
 	head := r.delta_buf.head_seq_val
-	from_seq := slot.ack_seq
 	mut ctx := r.dvv.clone() or { return map_clock_err(err) }
 	mut ok := false
 	defer {
@@ -1534,7 +1563,7 @@ fn (r &LocalReplica) build_full_vv_peer_export(slot &DeltaPeerSlot, peer_vv &clo
 	mut sib_total := 0
 	for i in 0 .. r.entries.len {
 		e := &r.entries[i]
-		mut include := e.reduction_seq > from_seq
+		mut include := e.reduction_seq > 0
 		if !include {
 			for s in e.mv.siblings {
 				if s.dot.counter() > peer_vv.get(s.dot.replica_id()) {
@@ -1555,7 +1584,7 @@ fn (r &LocalReplica) build_full_vv_peer_export(slot &DeltaPeerSlot, peer_vv &clo
 	mut k := 0
 	for i in 0 .. r.entries.len {
 		e := &r.entries[i]
-		mut include := e.reduction_seq > from_seq
+		mut include := e.reduction_seq > 0
 		if !include {
 			for s in e.mv.siblings {
 				if s.dot.counter() > peer_vv.get(s.dot.replica_id()) {

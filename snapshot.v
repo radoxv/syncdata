@@ -245,6 +245,9 @@ fn compute_full_snapshot_digest(origin clock.ReplicaId, schema u32, mode Conflic
 
 fn validate_snapshot_clock_invariants(vv &clock.VectorClock, dvv &clock.DottedVersionVector, has_gc bool, gc_h &clock.VectorClock) ! {
 	vv_len := vv.len()
+	if vv_len != dvv.replica_count() {
+		return errors.new_literal(err_corrupt_encoding, .corrupt, 'snapshot version vector disagrees with dvv contiguous base')
+	}
 	if vv_len > 0 {
 		mut vv_entries := []clock.VectorClockEntry{len: vv_len, cap: vv_len}
 		defer {
@@ -254,8 +257,8 @@ fn validate_snapshot_clock_invariants(vv &clock.VectorClock, dvv &clock.DottedVe
 		}
 		_ = vv.entries_copy_into(mut vv_entries) or { return map_clock_err(err) }
 		for e in vv_entries {
-			if e.counter > dvv.contiguous_counter(e.replica_id) {
-				return errors.new_literal(err_corrupt_encoding, .corrupt, 'snapshot version vector exceeds dvv contiguous counter')
+			if e.counter != dvv.contiguous_counter(e.replica_id) {
+				return errors.new_literal(err_corrupt_encoding, .corrupt, 'snapshot version vector disagrees with dvv contiguous counter')
 			}
 		}
 	}
@@ -1498,7 +1501,8 @@ pub fn (mut s SnapshotStaging) stage_page(page &SnapshotPage) ! {
 	if !s.initialized || !page.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized snapshot staging or page')
 	}
-	if page.encoded_size() > s.limits.max_page_bytes {
+	pg_sz := page.encoded_size()
+	if pg_sz <= 0 || pg_sz > s.limits.max_page_bytes {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'snapshot page exceeds max_page_bytes')
 	}
 	page.verify_digest()!
