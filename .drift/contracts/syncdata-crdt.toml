@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "syncdata-crdt"
-intent = "Verify associative, commutative, idempotent CRDT semilattices (GCounter, PNCounter, LwwRegister, add-wins OrSet, MvRegister, generic Replica[T], LocalReplica), schema-checked delta ChangeSet sync, immutable pinned paginated snapshot export and single atomic causal merge with generation and membership epoch guards, explicit Conflict resolution preserving ConflictProvenance, causal-stability tombstone GC, Merkle anti-entropy projection, and honest non-global-invariant guarantees in syncdata."
+intent = "Verify associative, commutative, idempotent CRDT semilattices (GCounter, PNCounter, LwwRegister, add-wins OrSet, MvRegister, generic Replica[T], LocalReplica), schema-checked delta ChangeSet sync, bounded per-peer delta-interval tracking and indexed O(delta) peer export, immutable pinned paginated snapshot export and single atomic causal merge with generation and membership epoch guards, explicit Conflict resolution preserving ConflictProvenance, causal-stability tombstone GC, Merkle anti-entropy projection, and honest non-global-invariant guarantees in syncdata."
 
 [use]
 profile = "syncdata-api@1"
@@ -12,7 +12,7 @@ reads = []
 indirect = ["clock/clock.v", "clock/hlc.v", "clock/dvv.v", "merkle/merkle.v"]
 
 [bind]
-code = ["syncdata.v", "crdt.v", "changeset.v", "conflict.v", "snapshot.v"]
+code = ["syncdata.v", "crdt.v", "changeset.v", "conflict.v", "snapshot.v", "delta_interval.v"]
 
 [cases.crdt-counters-aci-and-bounds]
 at = ["unit"]
@@ -154,6 +154,37 @@ then.category = "conflict"
 then.int_output = 252021
 then.int_secondary = 252023
 then.int_tertiary = 252019
+then.bool_output = true
+then.bool_secondary = true
+then.bool_tertiary = true
+
+[cases.crdt-delta-interval-peer-sync-and-gc]
+at = ["unit"]
+writes = []
+when.operation = "delta_interval_peer_sync_and_gc"
+when.int_input = 40
+when.int_arg = 2
+then.ok = false
+then.error_code = "252011"
+then.category = "conflict"
+then.int_output = 2
+then.int_secondary = 0
+then.int_tertiary = 1
+then.bool_output = true
+then.bool_secondary = true
+then.bool_tertiary = true
+
+[cases.crdt-delta-interval-bounds-and-expiry]
+at = ["unit"]
+writes = []
+when.operation = "delta_interval_bounds_and_expiry"
+when.int_limit = 2
+then.ok = false
+then.error_code = "252024"
+then.category = "conflict"
+then.int_output = 252005
+then.int_secondary = 252025
+then.int_tertiary = 252026
 then.bool_output = true
 then.bool_secondary = true
 then.bool_tertiary = true

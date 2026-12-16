@@ -131,7 +131,7 @@ with `make lsan`).
 | :--- | :--- | :--- |
 | [Clock](docs/modules/clock.md) | `import syncdata.clock` | `ReplicaId`, `Dot`, `LamportClock`, `VectorClock`, `HybridClock`, `DottedVersionVector` |
 | [Merkle](docs/modules/merkle.md) | `import syncdata.merkle` | Canonical SHA-256 `MerkleTree`, subtree-skipping `diff()`, `InclusionProof`, `ChangeJournal` |
-| [Syncdata](docs/modules/syncdata.md) | `import syncdata` | State/delta-state CRDTs (`GCounter`, `PNCounter`, `LwwRegister`, `OrSet`, `MvRegister`), `LocalReplica`, `SharedReplica`, `Conflict` |
+| [Syncdata](docs/modules/syncdata.md) | `import syncdata` | State/delta-state CRDTs (`GCounter`, `PNCounter`, `LwwRegister`, `OrSet`, `MvRegister`), `LocalReplica`, `SharedReplica`, `DeltaIntervalBuffer`, `Conflict` |
 | [Replica](docs/modules/replica.md) | `import syncdata.replica` | Standard Raft `ReplicatedLog`, joint-consensus `Membership`, `ReplicaSnapshot`, `ClusterSim` |
 
 ## Scope & Limits
@@ -150,7 +150,7 @@ with `make lsan`).
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (4 contracts / 41
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (4 contracts / 43
 cases).
 
 ```sh

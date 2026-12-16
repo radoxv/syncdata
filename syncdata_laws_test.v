@@ -972,3 +972,253 @@ fn test_laws_delta_changeset_converges_with_full_merge_on_concurrent_siblings() 
 	_, found_stale := stale.get_value_copy_into(k, mut dst)!
 	assert found_stale == false
 }
+
+fn law_make_key(idx int) []u8 {
+	return [u8(`k`), u8(`0` + (idx / 10)), u8(`0` + (idx % 10))]
+}
+
+fn law_make_val(tag u8, ver int) []u8 {
+	return [tag, u8(`0` + ((ver / 10) % 10)), u8(`0` + (ver % 10))]
+}
+
+fn law_export_delta(src &LocalReplica, peer clock.ReplicaId, peer_vv &clock.VectorClock, use_vv bool) !PeerDeltaExport {
+	if use_vv {
+		return src.export_changeset_for_peer_since(peer, peer_vv)
+	}
+	return src.export_changeset_for_peer(peer)
+}
+
+fn law_gc_node(mut n LocalReplica, mut o LocalReplica) !int {
+	mut hor := n.version_vector().clone()!
+	defer {
+		hor.destroy()
+	}
+	rep := n.gc_tombstones(&hor)!
+	_ = o.gc_tombstones(&hor)!
+	return rep.tombstones_reclaimed
+}
+
+fn law_snapshot_resync_peer(mut src LocalReplica, mut dst LocalReplica, dst_id clock.ReplicaId) ! {
+	mut snap := src.pin_snapshot()!
+	defer {
+		snap.destroy()
+	}
+	mut stg := new_snapshot_staging(dst.snapshot_decode_limits(4096)!)!
+	defer {
+		stg.destroy()
+	}
+	mut cur := u64(0)
+	for {
+		mut pg := snap.export_page(cur, PageLimits{ max_records: 8, max_bytes: 4096 })!
+		stg.stage_page(&pg)!
+		done := pg.is_last()
+		cur = pg.next_cursor()
+		pg.destroy()
+		if done {
+			break
+		}
+	}
+	_ = dst.merge_staged_snapshot(&stg, dst.generation())!
+	src.reset_delta_peer_with_vv(dst_id, snap.delta_seq(), snap.version_vector())!
+}
+
+fn law_assert_replica_equal(a &LocalReplica, b &LocalReplica, check_gc bool) ! {
+	mut mt_a := a.build_merkle_tree()!
+	mut mt_b := b.build_merkle_tree()!
+	defer {
+		mt_a.destroy()
+		mt_b.destroy()
+	}
+	assert mt_a.root()!.equal(mt_b.root()!)
+	assert a.version_vector().compare(b.version_vector())! == .equal
+	if check_gc {
+		assert a.has_gc_horizon() == b.has_gc_horizon()
+		if a.has_gc_horizon() {
+			assert a.gc_horizon().compare(b.gc_horizon())! == .equal
+		}
+	}
+}
+
+fn run_delta_mesh_oracle(mode ConflictMode, max_intervals int, seed u64) ! {
+	cfg := LocalReplicaConfig{
+		schema_version:      1
+		domain_tag:          'law.delta.mesh.v1'
+		conflict_mode:       mode
+		tombstone_gc:        .gc_after_causal_stability
+		provenance_overflow: .evict_oldest
+		max_keys:            64
+		max_replicas:        8
+		max_counter:         10_000
+		max_pending_dots:    64
+		max_siblings:        8
+		max_key_bytes:       32
+		max_value_bytes:     64
+		max_provenance:      16
+	}
+	dcfg := DeltaIntervalConfig{
+		max_peers:       8
+		max_intervals:   max_intervals
+		max_key_bytes:   32
+		overflow_policy: .evict_oldest
+	}
+	n_nodes := 4
+	mut ids := []clock.ReplicaId{len: n_nodes, cap: n_nodes}
+	mut nodes := []LocalReplica{len: n_nodes, cap: n_nodes}
+	mut oracle_full := []LocalReplica{len: n_nodes, cap: n_nodes}
+	defer {
+		for i in 0 .. n_nodes {
+			nodes[i].destroy()
+			oracle_full[i].destroy()
+		}
+		unsafe {
+			nodes.free()
+			oracle_full.free()
+			ids.free()
+		}
+	}
+	for i in 0 .. n_nodes {
+		ids[i] = clock.new_replica_id(u64(i + 1))!
+		nodes[i] = new_local_replica(ids[i], cfg)!
+		oracle_full[i] = new_local_replica(ids[i], cfg)!
+		nodes[i].enable_delta_intervals(dcfg)!
+	}
+	for i in 0 .. n_nodes {
+		for j in 0 .. n_nodes {
+			if i != j {
+				nodes[i].register_delta_peer(ids[j], 0)!
+			}
+		}
+	}
+
+	mut rng := seed
+	mut ts_ns := u64(10_000)
+	mut resync_triggered := 0
+	mut gc_triggered := 0
+	for step in 0 .. 180 {
+		rng = (rng ^ (rng << 13)) ^ ((rng ^ (rng << 13)) >> 7)
+		rng ^= rng << 17
+		op := int(rng % 12)
+		src := int((rng >> 8) % u64(n_nodes))
+		dst := int((rng >> 12) % u64(n_nodes))
+		key_id := int((rng >> 16) % 20)
+		if step == 60 || step == 120 {
+			// Deterministic periodic tombstone GC across nodes!
+			for g_i in 0 .. n_nodes {
+				reclaimed := law_gc_node(mut nodes[g_i], mut oracle_full[g_i])!
+				if reclaimed > 0 {
+					gc_triggered++
+				}
+			}
+		} else if op < 5 {
+			k := law_make_key(if op == 0 { key_id % 3 } else { key_id })
+			v := law_make_val(u8(`a` + src), step)
+			ts_ns++
+			ts := law_ts(ts_ns, 0, u64(src + 1))!
+			_ = nodes[src].put(k, v, ts)!
+			_ = oracle_full[src].put(k, v, ts)!
+			unsafe {
+				k.free()
+				v.free()
+			}
+		} else if op == 5 {
+			k := law_make_key(key_id)
+			ts_ns++
+			ts := law_ts(ts_ns, 0, u64(src + 1))!
+			_ = nodes[src].delete(k, ts)!
+			_ = oracle_full[src].delete(k, ts)!
+			unsafe { k.free() }
+		} else if op == 6 && src != dst {
+			// Full merge directly into a delta-tracked node!
+			nsrc_ref := unsafe { &nodes[src] }
+			osrc_ref := unsafe { &oracle_full[src] }
+			_ = nodes[dst].merge(nsrc_ref)!
+			_ = oracle_full[dst].merge(osrc_ref)!
+			law_assert_replica_equal(unsafe { &nodes[dst] }, unsafe { &oracle_full[dst] },
+				false)!
+		} else if src != dst {
+			// Per-peer delta sync with drops, duplicates, delayed ACKs, eviction/GC snapshot recovery!
+			use_vv := (step % 2) == 1
+			if mut exp := law_export_delta(unsafe { &nodes[src] }, ids[dst], nodes[dst].version_vector(),
+				use_vv)
+			{
+				if op != 8 {
+					_ = nodes[dst].apply_peer_delta(&exp)!
+					if op == 9 {
+						_ = nodes[dst].apply_peer_delta(&exp)!
+					}
+					osrc_ref := unsafe { &oracle_full[src] }
+					_ = oracle_full[dst].merge(osrc_ref)!
+					// Unconditional immediate per-delivery check against full-state merge oracle!
+					law_assert_replica_equal(unsafe { &nodes[dst] }, unsafe { &oracle_full[dst] },
+						false)!
+					if op != 9 {
+						nodes[src].ack_delta_peer_with_vv(ids[dst], exp.exported_seq(),
+							exp.peer_incarnation(), nodes[dst].version_vector())!
+						if exp.from_seq() > 0 {
+							nodes[src].ack_delta_peer(ids[dst], exp.from_seq())!
+						}
+					}
+				}
+				exp.destroy()
+			} else {
+				code := errors.code_of(err)
+				errors.destroy_error(err)
+				assert code == err_interval_expired || code == err_unsafe_gc_horizon
+				law_snapshot_resync_peer(mut nodes[src], mut nodes[dst], ids[dst])!
+				osrc_ref := unsafe { &oracle_full[src] }
+				_ = oracle_full[dst].merge(osrc_ref)!
+				law_assert_replica_equal(unsafe { &nodes[dst] }, unsafe { &oracle_full[dst] },
+					false)!
+				resync_triggered++
+			}
+			if step % 15 == 0 {
+				_ = nodes[src].compact_delta_intervals()!
+			}
+		}
+	}
+
+	// Final anti-entropy drain across all pairs so every replica converges completely!
+	for _ in 0 .. 2 {
+		for i in 0 .. n_nodes {
+			for j in 0 .. n_nodes {
+				if i == j {
+					continue
+				}
+				if mut exp := nodes[i].export_changeset_for_peer_since(ids[j], nodes[j].version_vector()) {
+					_ = nodes[j].apply_peer_delta(&exp)!
+					nodes[i].ack_delta_peer_with_vv(ids[j], exp.exported_seq(), exp.peer_incarnation(),
+						nodes[j].version_vector())!
+					exp.destroy()
+				} else {
+					code := errors.code_of(err)
+					errors.destroy_error(err)
+					assert code == err_interval_expired || code == err_unsafe_gc_horizon
+					law_snapshot_resync_peer(mut nodes[i], mut nodes[j], ids[j])!
+					resync_triggered++
+				}
+				of_ref := unsafe { &oracle_full[i] }
+				_ = oracle_full[j].merge(of_ref)!
+			}
+		}
+	}
+
+	// Every node in delta-interval mesh must match full-state oracle bit-for-bit (Merkle root & VV)!
+	for i in 0 .. n_nodes {
+		law_assert_replica_equal(unsafe { &nodes[i] }, unsafe { &oracle_full[0] }, false)!
+		_ = nodes[i].compact_delta_intervals()!
+		assert nodes[i].delta_interval_stats()!.retained_keys == 0
+	}
+	if max_intervals < 12 {
+		assert resync_triggered > 0
+	}
+	assert gc_triggered > 0
+}
+
+// Differential oracle law test: 4-replica mesh under packet loss, duplicates, delayed/stale
+// ACKs, hot-key overwrites, conflicts, deletes, full merges, compaction, eviction, and
+// GC + PinnedSnapshot recovery in BOTH .multi_value_explicit and .lww_hybrid_clock modes.
+fn test_law_delta_interval_differential_oracle_mesh() ! {
+	run_delta_mesh_oracle(.multi_value_explicit, 64, u64(0x5eed_cafe_1234_5678))!
+	run_delta_mesh_oracle(.multi_value_explicit, 8, u64(0xdead_beef_8765_4321))!
+	run_delta_mesh_oracle(.lww_hybrid_clock, 16, u64(0xcafe_babe_0123_4567))!
+}

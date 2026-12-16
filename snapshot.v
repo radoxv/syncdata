@@ -665,6 +665,7 @@ pub struct PinnedSnapshot {
 	conflict_mode_val    ConflictMode
 	generation_val       u64
 	membership_epoch_val u64
+	delta_seq_val        u64
 	snapshot_digest_val  inspect.Digest
 	initialized          bool
 mut:
@@ -718,6 +719,7 @@ pub fn (r &LocalReplica) pin_snapshot() !PinnedSnapshot {
 		conflict_mode_val:    r.conflict_mode_val
 		generation_val:       r.generation_val
 		membership_epoch_val: r.membership_epoch_val
+		delta_seq_val:        if r.has_delta_buf { r.delta_buf.head_seq_val } else { u64(0) }
 		snapshot_digest_val:  snap_dig
 		initialized:          true
 		domain:               domain
@@ -767,6 +769,12 @@ pub fn (s &PinnedSnapshot) generation() u64 {
 // membership_epoch returns the membership epoch pinned in s.
 pub fn (s &PinnedSnapshot) membership_epoch() u64 {
 	return s.membership_epoch_val
+}
+
+// delta_seq returns the local delta-interval head_seq captured when s was pinned
+// (0 when delta-interval tracking was disabled or empty at pin time).
+pub fn (s &PinnedSnapshot) delta_seq() u64 {
+	return s.delta_seq_val
 }
 
 // entry_count returns the number of canonical sorted entries pinned in s.

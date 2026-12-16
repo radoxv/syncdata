@@ -12,7 +12,7 @@ explicit schema-versioned delta `ChangeSet`s, conflict preservation and
 provenance-retaining resolution, causal-stability tombstone garbage collection,
 and Merkle anti-entropy projection:
 
-- `version` (`pub const version = '0.2.0'`), `new_version_vector` helper over
+- `version` (`pub const version = '0.3.0'`), `new_version_vector` helper over
   `syncdata.clock.VectorClock`.
 - **Concrete Semilattice CRDTs** (associative, commutative, idempotent, all with
   canonical binary `encode_into` / `decode_*` and idempotent `destroy()`):
@@ -61,9 +61,54 @@ and Merkle anti-entropy projection:
     `export_changeset_since`, `apply_changeset` (and `ChangeSet.apply_to`),
     `gc_tombstones(stable_horizon)`, `gc_tombstones_for_epoch(stable_horizon, expected_epoch)`,
     `has_gc_horizon`, `gc_horizon`, `generation`, `membership_epoch`,
-    `advance_membership_epoch`, `pin_snapshot`, `snapshot_decode_limits`,
-    `merge_staged_snapshot`, `build_merkle_tree`, `provenance_count`,
-    `provenance_at`, `guarantees_global_invariants() bool` (always `false`).
+    `advance_membership_epoch`, `pin_snapshot`, `snapshot_decode_limits`, `merge_staged_snapshot`,
+    `enable_delta_intervals`, `has_delta_intervals`, `delta_interval_stats`,
+    `register_delta_peer`, `register_delta_peer_with_vv`,
+    `unregister_delta_peer`, `ack_delta_peer`, `ack_delta_peer_with_vv`,
+    `reset_delta_peer`, `reset_delta_peer_with_vv`, `delta_peer_watermark`,
+    `compact_delta_intervals`, `export_changeset_for_peer`,
+    `export_changeset_for_peer_since`, `apply_peer_delta`,
+    `build_merkle_tree`, `provenance_count`, `provenance_at`,
+    `guarantees_global_invariants() bool` (always `false`).
+  - **Per-Peer Delta-Interval Tracking & Indexed Export:**
+    - `DeltaIntervalBuffer` (`new_delta_interval_buffer`, `record_key`,
+      `record_gc_barrier`, `register_peer`, `unregister_peer`, `ack_peer`,
+      `ack_peer_for_incarnation`, `reset_peer`, `peer_watermark`,
+      `compact_acknowledged`, `export_peer_keys`, `removal_barrier_seq`,
+      `stats`, `destroy`) — bounded coalescing recency slab + zero-tombstone
+      backward-shift open-addressed hash index with explicit
+      `DeltaIntervalConfig` (`max_peers`, `max_intervals`, `max_key_bytes`,
+      `overflow_policy: DeltaOverflowPolicy` `.evict_oldest` /
+      `.reject_when_full`, failing closed on `.unset`) and `DeltaKeyInterval`
+      canonical key export. Under `.reject_when_full`, `compact_acknowledged()`
+      requires at least one registered and acknowledged peer to reclaim slots.
+    - `LocalReplica` / `SharedReplica` opt-in `enable_delta_intervals` tracks
+      mutations atomically across `put`, `delete`, `apply_resolution`, `merge`,
+      `apply_changeset`, `merge_staged_snapshot`, and `gc_tombstones` without
+      changing `LocalReplicaConfig` or `export_changeset_since`.
+    - `export_changeset_for_peer` and `export_changeset_for_peer_since` return
+      an owned `PeerDeltaExport` (`from_seq`, `exported_seq`,
+      `peer_incarnation`, `has_base_frontier`, `changeset`, `apply_to`, `len`,
+      `destroy`) without advancing `ack_seq` until `ack_delta_peer` or
+      incarnation-fenced `ack_delta_peer_with_vv` confirms durable delivery.
+      Candidate discovery is $O(d)$ (with $O(1)$ `entry_hint` fast-hit and
+      $O(\log N)$ fallback) when $16d < N$ and crosses over adaptively to an
+      inline `mut_seq` sequential scan when $16d \ge N$ (or falls back to an
+      $O(N)$ `peer_vv` scan when a historical plain ACK lacks an exact causal
+      frontier; end-to-end export also clones `r.dvv` and any causal base
+      frontier, sorts $d$ candidates in $O(d \log d)$, filters siblings, and
+      copies payload bytes). Enforces `err_unsafe_gc_horizon` (`252011`),
+      unrepresented causal-removal and direct-GC barriers
+      (`removal_barrier_seq`), non-repeating peer `incarnation` fencing across
+      reset and unregister/register cycles, `err_interval_expired` (`252024`),
+      sibling-reduction emission, full causal frontier regression detection
+      across local and relayed origins, and receiver-side `apply_peer_delta`
+      base-frontier validation (`SCS1` raw `ChangeSet` transports across peer
+      restarts must fence incarnations or apply via `apply_peer_delta`;
+      restoring a peer from an earlier snapshot with an identical `VectorClock`
+      that reverts prior sibling reductions must invoke `reset_delta_peer` or
+      full snapshot resync). `PinnedSnapshot.delta_seq()` +
+      `reset_delta_peer_with_vv` enable gap-free post-snapshot recovery.
   - **Immutable Snapshot Pin & Paginated Full-State Sync:**
     - `PinnedSnapshot` — immutable owned source snapshot pinning `entries`,
       `vv`, `dvv`, `gc_horizon`, `has_gc`, `conflict_mode`, `generation`,
@@ -90,7 +135,13 @@ and Merkle anti-entropy projection:
     (`version_vector_clone`, `has_gc_horizon`, `gc_horizon_clone`,
     `generation`, `membership_epoch`, `advance_membership_epoch`,
     `gc_tombstones_for_epoch`, `snapshot_decode_limits`, `pin_snapshot`,
-    `merge_staged_snapshot`, `provenance_clone_at`, etc.).
+    `merge_staged_snapshot`, `enable_delta_intervals`, `has_delta_intervals`,
+    `delta_interval_stats`, `register_delta_peer`,
+    `register_delta_peer_with_vv`, `unregister_delta_peer`, `ack_delta_peer`,
+    `ack_delta_peer_with_vv`, `reset_delta_peer`, `reset_delta_peer_with_vv`,
+    `delta_peer_watermark`, `compact_delta_intervals`,
+    `export_changeset_for_peer`, `export_changeset_for_peer_since`,
+    `apply_peer_delta`, `provenance_clone_at`, etc.).
   - `ChangeSet` — canonical binary-serializable delta (`encode_into`,
     `decode_changeset` with explicit `ChangeSetLimits.max_counter` and
     `max_total_bytes`) strictly enforcing `schema_version`, `domain_tag`, and
@@ -123,6 +174,9 @@ and Merkle anti-entropy projection:
 | `err_page_order` | `252021` | `.conflict` | Out-of-order, duplicate, gap, or post-completion snapshot page cursor |
 | `err_snapshot_incomplete` | `252022` | `.conflict` | `merge_staged_snapshot` called before all remote pages (`is_last`) were staged |
 | `err_digest_mismatch` | `252023` | `.corrupt` | Snapshot page SHA-256 digest verification failed |
+| `err_interval_expired` | `252024` | `.conflict` | Peer delta watermark predates `compacted_through_seq` or `peer_vv` regressed below acknowledged watermark |
+| `err_peer_not_found` | `252025` | `.not_found` | Peer `ReplicaId` is not registered in the delta-interval tracker |
+| `err_delta_tracking_disabled` | `252026` | `.conflict` | Delta-interval operation invoked before `enable_delta_intervals` |
 
 ## Boundaries & Guarantees
 

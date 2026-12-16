@@ -1041,6 +1041,355 @@ fn run_syncdata_crdt_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			}
 			bool_tert = dst_r.generation() == gen_ep2 && dst_r.key_count() == 1
 		}
+		'delta_interval_peer_sync_and_gc' {
+			n_keys := int(ctx.when_int(case_id, 'int_input')!)
+			hot_k := int(ctx.when_int(case_id, 'int_arg')!)
+			r1 := clock.new_replica_id(1)!
+			r2 := clock.new_replica_id(2)!
+			r3 := clock.new_replica_id(3)!
+			cfg := syncdata.LocalReplicaConfig{
+				schema_version:      1
+				domain_tag:          'drift.delta.v1'
+				conflict_mode:       .multi_value_explicit
+				tombstone_gc:        .gc_after_causal_stability
+				provenance_overflow: .reject_when_full
+				max_keys:            64
+				max_replicas:        8
+				max_counter:         10_000
+				max_pending_dots:    64
+				max_siblings:        8
+				max_key_bytes:       64
+				max_value_bytes:     128
+				max_provenance:      8
+			}
+			mut a := syncdata.new_local_replica(r1, cfg)!
+			mut p2 := syncdata.new_local_replica(r2, cfg)!
+			mut p3 := syncdata.new_local_replica(r3, cfg)!
+			mut p2_oracle := syncdata.new_local_replica(r2, cfg)!
+			mut p3_oracle := syncdata.new_local_replica(r3, cfg)!
+			defer {
+				a.destroy()
+				p2.destroy()
+				p3.destroy()
+				p2_oracle.destroy()
+				p3_oracle.destroy()
+			}
+			a.enable_delta_intervals(syncdata.DeltaIntervalConfig{
+				max_peers:       8
+				max_intervals:   64
+				max_key_bytes:   64
+				overflow_policy: .evict_oldest
+			})!
+			a.register_delta_peer(r2, 0)!
+			a.register_delta_peer(r3, 0)!
+
+			for i in 0 .. n_keys {
+				k := [u8(`k`), u8(`0` + (i / 10)), u8(`0` + (i % 10))]
+				v := [u8(`v`), u8(`0` + (i / 10)), u8(`0` + (i % 10))]
+				_ = a.put(k, v, drift_ts(u64(100 + i), 0, 1)!)!
+				unsafe {
+					k.free()
+					v.free()
+				}
+			}
+			// Sync both peers on initial state and compact buffer to 0 retained keys.
+			mut e2_init := a.export_changeset_for_peer(r2)!
+			mut e3_init := a.export_changeset_for_peer(r3)!
+			_ = p2.apply_changeset(e2_init.changeset())!
+			_ = p3.apply_changeset(e3_init.changeset())!
+			_ = p2_oracle.merge(&a)!
+			_ = p3_oracle.merge(&a)!
+			a.ack_delta_peer(r2, e2_init.exported_seq())!
+			a.ack_delta_peer(r3, e3_init.exported_seq())!
+			e2_init.destroy()
+			e3_init.destroy()
+			_ = a.compact_delta_intervals()!
+
+			// Overwrite hot_k keys 4 times each (coalescing -> exactly hot_k retained keys!).
+			for round in 0 .. 4 {
+				for h in 0 .. hot_k {
+					k := [u8(`k`), `0`, u8(`0` + h)]
+					v := [u8(`h`), u8(`0` + round), u8(`0` + h)]
+					_ = a.put(k, v, drift_ts(u64(300 + round * 10 + h), 0, 1)!)!
+					unsafe {
+						k.free()
+						v.free()
+					}
+				}
+			}
+			int_out = i64(a.delta_interval_stats()!.retained_keys)
+
+			// Export to p2 (VV-filtered, below crossover: 2*16=32 < 40!) and verify BIT-EXACT encoded bytes vs export_changeset_since + full merge!
+			mut e2_hot := a.export_changeset_for_peer_since(r2, p2.version_vector())!
+			mut cs_lin := a.export_changeset_since(p2.version_vector())!
+			s_hot := e2_hot.changeset().encoded_size()
+			s_lin := cs_lin.encoded_size()
+			mut bytes_match := s_hot == s_lin && e2_hot.len() == cs_lin.len()
+			if bytes_match && s_hot > 0 {
+				mut bh := []u8{len: s_hot, cap: s_hot}
+				mut bl := []u8{len: s_lin, cap: s_lin}
+				_ = e2_hot.changeset().encode_into(mut bh)!
+				_ = cs_lin.encode_into(mut bl)!
+				bytes_match = bh == bl
+				unsafe {
+					bh.free()
+					bl.free()
+				}
+			}
+			bool_out = bytes_match
+			_ = p2.apply_peer_delta(&e2_hot)!
+			_ = p2_oracle.merge(&a)!
+			a.ack_delta_peer_with_vv(r2, e2_hot.exported_seq(), e2_hot.peer_incarnation(),
+				p2.version_vector())!
+			a.ack_delta_peer(r2, 1)! // stale ACK ignored monotonically
+			e2_hot.destroy()
+			cs_lin.destroy()
+			mut mt2 := p2.build_merkle_tree()!
+			mut mt2o := p2_oracle.build_merkle_tree()!
+			bool_out = bool_out && mt2.root()!.equal(mt2o.root()!)
+			mt2.destroy()
+			mt2o.destroy()
+
+			// Delete k00 while p3 is offline; p2 syncs delete; A runs gc_tombstones.
+			k_del := [u8(`k`), `0`, `0`]
+			k_post := [u8(`z`), `9`, `9`]
+			v_post := [u8(`p`), `9`, `9`]
+			defer {
+				unsafe {
+					k_del.free()
+					k_post.free()
+					v_post.free()
+				}
+			}
+			_ = a.delete(k_del, drift_ts(500, 0, 1)!)!
+			mut e2_del := a.export_changeset_for_peer(r2)!
+			_ = p2.apply_changeset(e2_del.changeset())!
+			a.ack_delta_peer(r2, e2_del.exported_seq())!
+			e2_del.destroy()
+			_ = a.gc_tombstones(p2.version_vector())!
+
+			// Offline p3 fails closed with 252011 (err_unsafe_gc_horizon)!
+			if mut bad_gc := a.export_changeset_for_peer(r3) {
+				bad_gc.destroy()
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = cat_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+
+			// Recover p3 via PinnedSnapshot + snap.delta_seq() despite concurrent write k_post on A!
+			mut snap := a.pin_snapshot()!
+			defer {
+				snap.destroy()
+			}
+			snap_seq := snap.delta_seq()
+			_ = a.put(k_post, v_post, drift_ts(600, 0, 1)!)!
+			mut stg := syncdata.new_snapshot_staging(p3.snapshot_decode_limits(4096)!)!
+			defer {
+				stg.destroy()
+			}
+			mut cur := u64(0)
+			for {
+				mut pg := snap.export_page(cur, syncdata.PageLimits{
+					max_records: 8
+					max_bytes:   4096
+				})!
+				stg.stage_page(&pg)!
+				done := pg.is_last()
+				cur = pg.next_cursor()
+				pg.destroy()
+				if done {
+					break
+				}
+			}
+			_ = p3.merge_staged_snapshot(&stg, p3.generation())!
+			a.reset_delta_peer(r3, snap_seq)!
+			mut e3_tail := a.export_changeset_for_peer(r3)!
+			int_tert = i64(e3_tail.len())
+			_ = p3.apply_changeset(e3_tail.changeset())!
+			a.ack_delta_peer(r3, e3_tail.exported_seq())!
+			e3_tail.destroy()
+
+			// Resync p2 past direct-GC removal_barrier_seq via snapshot + reset_delta_peer_with_vv,
+			// deliver k_post via delta, and compact all acknowledged slots -> 0 retained keys!
+			mut p2_barrier_ok := false
+			if mut bad_p2 := a.export_changeset_for_peer_since(r2, p2.version_vector()) {
+				bad_p2.destroy()
+			} else {
+				p2_barrier_ok = errors.code_of(err) == syncdata.err_interval_expired
+				errors.destroy_error(err)
+			}
+			_ = p2.merge_staged_snapshot(&stg, p2.generation())!
+			a.reset_delta_peer_with_vv(r2, snap_seq, snap.version_vector())!
+			mut e2_tail := a.export_changeset_for_peer_since(r2, p2.version_vector())!
+			_ = p2.apply_peer_delta(&e2_tail)!
+			a.ack_delta_peer_with_vv(r2, e2_tail.exported_seq(), e2_tail.peer_incarnation(),
+				p2.version_vector())!
+			e2_tail.destroy()
+			_ = a.compact_delta_intervals()!
+			int_sec = i64(a.delta_interval_stats()!.retained_keys)
+
+			_ = p3_oracle.merge(&a)!
+			mut mt3 := p3.build_merkle_tree()!
+			mut mt3o := p3_oracle.build_merkle_tree()!
+			bool_sec = p2_barrier_ok && mt3.root()!.equal(mt3o.root()!)
+			mt3.destroy()
+			mt3o.destroy()
+
+			mut dst := []u8{len: 32, cap: 32}
+			defer {
+				unsafe { dst.free() }
+			}
+			_, f_del := p3.get_value_copy_into(k_del, mut dst)!
+			n_post, f_post := p3.get_value_copy_into(k_post, mut dst)!
+			bool_tert = !f_del && f_post && dst[..n_post] == v_post
+		}
+		'delta_interval_bounds_and_expiry' {
+			lim := int(ctx.when_int(case_id, 'int_limit')!)
+			r1 := clock.new_replica_id(1)!
+			r2 := clock.new_replica_id(2)!
+			cfg := syncdata.LocalReplicaConfig{
+				schema_version:      1
+				domain_tag:          'drift.delta.bnd.v1'
+				conflict_mode:       .multi_value_explicit
+				tombstone_gc:        .gc_after_causal_stability
+				provenance_overflow: .reject_when_full
+				max_keys:            32
+				max_replicas:        4
+				max_counter:         1000
+				max_pending_dots:    16
+				max_siblings:        4
+				max_key_bytes:       64
+				max_value_bytes:     128
+				max_provenance:      8
+			}
+			mut a_rej := syncdata.new_local_replica(r1, cfg)!
+			mut a_ev := syncdata.new_local_replica(r1, cfg)!
+			mut p2 := syncdata.new_local_replica(r2, cfg)!
+			defer {
+				a_rej.destroy()
+				a_ev.destroy()
+				p2.destroy()
+			}
+
+			// Disabled delta tracking -> 252026 (err_delta_tracking_disabled).
+			if _ := a_rej.delta_interval_stats() {
+			} else {
+				int_tert = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+
+			// .unset overflow policy -> 252001 (err_invalid_config).
+			if _ := a_rej.enable_delta_intervals(syncdata.DeltaIntervalConfig{
+				max_peers:       4
+				max_intervals:   lim
+				max_key_bytes:   64
+				overflow_policy: .unset
+			}) {
+			} else {
+				bool_out = errors.code_of(err) == syncdata.err_invalid_config
+				errors.destroy_error(err)
+			}
+
+			// .reject_when_full: unregistered peer -> 252025; overflow key -> 252005 atomically.
+			a_rej.enable_delta_intervals(syncdata.DeltaIntervalConfig{
+				max_peers:       4
+				max_intervals:   lim
+				max_key_bytes:   64
+				overflow_policy: .reject_when_full
+			})!
+			if mut bad_p := a_rej.export_changeset_for_peer(r2) {
+				bad_p.destroy()
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			for i in 0 .. lim {
+				k := [u8(`r`), u8(`0` + i)]
+				v := [u8(`v`), u8(`0` + i)]
+				_ = a_rej.put(k, v, drift_ts(u64(100 + i), 0, 1)!)!
+				unsafe {
+					k.free()
+					v.free()
+				}
+			}
+			gen_before := a_rej.generation()
+			kx := [u8(`r`), `9`]
+			vx := [u8(`v`), `9`]
+			defer {
+				unsafe {
+					kx.free()
+					vx.free()
+				}
+			}
+			if _ := a_rej.put(kx, vx, drift_ts(200, 0, 1)!) {
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			bool_sec = a_rej.generation() == gen_before && a_rej.key_count() == lim
+
+			// .evict_oldest: exceeding max_intervals evicts oldest and fails closed with 252024;
+			// silent peer restart VV regression also fails closed with 252024.
+			a_ev.enable_delta_intervals(syncdata.DeltaIntervalConfig{
+				max_peers:       4
+				max_intervals:   lim
+				max_key_bytes:   64
+				overflow_policy: .evict_oldest
+			})!
+			a_ev.register_delta_peer(r2, 0)!
+			for i in 0 .. lim + 2 {
+				k := [u8(`e`), u8(`0` + i)]
+				v := [u8(`v`), u8(`0` + i)]
+				_ = a_ev.put(k, v, drift_ts(u64(100 + i), 0, 1)!)!
+				unsafe {
+					k.free()
+					v.free()
+				}
+			}
+			if mut bad_exp := a_ev.export_changeset_for_peer(r2) {
+				bad_exp.destroy()
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = cat_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			// Reset peer to head_seq, then verify:
+			// (1) silent peer restart with empty VV -> 252024,
+			// (2) delayed pre-restart partial export rejected by apply_peer_delta -> 252024,
+			// (3) stale incarnation ACK rejected -> 252019!
+			st_ev := a_ev.delta_interval_stats()!
+			a_ev.reset_delta_peer(r2, st_ev.head_seq)!
+			inc_after := a_ev.delta_peer_watermark(r2)!.incarnation
+			mut reg_ok := false
+			if mut bad_reg := a_ev.export_changeset_for_peer_since(r2, p2.version_vector()) {
+				bad_reg.destroy()
+			} else {
+				reg_ok = errors.code_of(err) == syncdata.err_interval_expired
+				errors.destroy_error(err)
+			}
+			_ = a_ev.put(kx, vx, drift_ts(300, 0, 1)!)!
+			mut part_pe := a_ev.export_changeset_for_peer(r2)!
+			mut delayed_ok := false
+			if _ := p2.apply_peer_delta(&part_pe) {
+			} else {
+				delayed_ok = errors.code_of(err) == syncdata.err_interval_expired
+					&& p2.key_count() == 0
+				errors.destroy_error(err)
+			}
+			part_pe.destroy()
+			mut inc_ok := false
+			if _ := a_ev.ack_delta_peer_with_vv(r2, a_ev.delta_interval_stats()!.head_seq,
+				inc_after - 1, p2.version_vector())
+			{
+			} else {
+				inc_ok = errors.code_of(err) == syncdata.err_generation_mismatch
+				errors.destroy_error(err)
+			}
+			bool_tert = reg_ok && delayed_ok && inc_ok
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -1091,6 +1440,8 @@ fn test_syncdata_crdt_contract() ! {
 		'crdt-zero-and-unset-rejected',
 		'crdt-paginated-snapshot-c1-and-gc',
 		'crdt-snapshot-guards-and-epoch',
+		'crdt-delta-interval-peer-sync-and-gc',
+		'crdt-delta-interval-bounds-and-expiry',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'syncdata-crdt'
