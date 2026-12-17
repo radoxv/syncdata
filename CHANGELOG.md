@@ -2,8 +2,7 @@
 
 All notable changes to `radoxv/syncdata` are documented in this file.
 
-## [Unreleased]
-
+## 0.3.1
 - Wire codecs (`changeset.v`, `crdt.v`, `snapshot.v`, `clock/clock.v`,
   `clock/dvv.v`, `merkle/journal.v`, `replica/membership.v`, `replica/log.v`,
   `replica/raft.v`): added pre-allocation remaining-byte bounds checks before
