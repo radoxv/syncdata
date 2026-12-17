@@ -12,7 +12,7 @@ explicit schema-versioned delta `ChangeSet`s, conflict preservation and
 provenance-retaining resolution, causal-stability tombstone garbage collection,
 and Merkle anti-entropy projection:
 
-- `version` (`pub const version = '0.3.0'`), `new_version_vector` helper over
+- `version` (`pub const version = '0.3.1'`), `new_version_vector` helper over
   `syncdata.clock.VectorClock`.
 - **Concrete Semilattice CRDTs** (associative, commutative, idempotent, all with
   canonical binary `encode_into` / `decode_*` and idempotent `destroy()`):

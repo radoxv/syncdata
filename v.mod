@@ -1,7 +1,7 @@
 Module {
 	name: 'syncdata'
 	description: 'Explicit-lifetime local-first CRDTs, causal logical and hybrid clocks, canonical Merkle trees and incremental change journals, and Raft consensus replication with joint membership and deterministic cluster simulation for V'
-	version: '0.3.0'
+	version: '0.3.1'
 	license: 'MIT'
 	author: 'Lukasz Radkiewicz'
 	repo_url: 'https://github.com/radoxv/syncdata'

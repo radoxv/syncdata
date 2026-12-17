@@ -9,7 +9,7 @@ import syncdata.merkle
 import syncdata.replica
 
 fn run() ! {
-	assert syncdata.version == '0.3.0'
+	assert syncdata.version == '0.3.1'
 	r1 := clock.new_replica_id(1)!
 	r2 := clock.new_replica_id(2)!
 

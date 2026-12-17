@@ -12,7 +12,7 @@ import syncdata.clock
 import syncdata.merkle
 
 // version matches v.mod.
-pub const version = '0.3.0'
+pub const version = '0.3.1'
 
 // Local stable error codes for root module syncdata (252000..252999).
 pub const err_invalid_config = 252001
