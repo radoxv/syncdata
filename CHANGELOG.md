@@ -2,6 +2,10 @@
 
 All notable changes to `radoxv/syncdata` are documented in this file.
 
+## [Unreleased]
+
+- Bump `tools/drift/cli-version` to `0.16.2` and enable `vlint 0.3.5` (74 rules: `build-prod-lto-perf`, `mem-unsafe-mut-alias-hazard`).
+
 ## 0.3.1
 - Wire codecs (`changeset.v`, `crdt.v`, `snapshot.v`, `clock/clock.v`,
   `clock/dvv.v`, `merkle/journal.v`, `replica/membership.v`, `replica/log.v`,
