@@ -4,6 +4,8 @@ All notable changes to `radoxv/syncdata` are documented in this file.
 
 ## [Unreleased]
 
+
+- **CI (`v_deps`):** sync pinned dependency refs to v0.2.2 (storage), v0.4.2 (bench), v0.4.0 (inspect).
 - Bump `tools/drift/cli-version` to `0.16.2` and enable `vlint 0.3.5` (74 rules: `build-prod-lto-perf`, `mem-unsafe-mut-alias-hazard`).
 
 ## 0.3.1
