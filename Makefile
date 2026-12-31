@@ -19,7 +19,11 @@ VMOD_ROOT := $(CURDIR)/.build/vmodules
 VMODULES_PATH := $(VMOD_ROOT):$(shell dirname '$(CURDIR)'):$(HOME)/.vmodules
 TSAN_TESTS := clock/clock_test.v merkle/merkle_test.v syncdata_test.v replica/replica_test.v
 
-.PHONY: vmod-shim check check-imports check-docs ext-probe restart-check test fmt vet lsan tsan lint drift-check drift-gate bridge-provenance countergreen package clean
+COVERAGE_FILES := changeset.v clock/clock.v clock/dvv.v clock/hlc.v conflict.v crdt.v \
+	delta_interval.v merkle/batch.v merkle/journal.v merkle/merkle.v merkle/subtree.v \
+	replica/log.v replica/membership.v replica/raft.v replica/sim.v snapshot.v syncdata.v
+
+.PHONY: vmod-shim check check-imports check-docs ext-probe restart-check test coverage fmt vet lsan tsan lint drift-check drift-gate bridge-provenance countergreen package clean
 
 vmod-shim:
 	@mkdir -p '$(VMOD_ROOT)'
@@ -36,6 +40,15 @@ check-docs: vmod-shim
 
 test: vmod-shim
 	V='$(V)' VMODULES='$(VMODULES_PATH)' python3 tools/test.py
+
+coverage: vmod-shim
+	rm -rf -- .build/cover
+	mkdir -p .build/cover
+	VMODULES='$(VMODULES_PATH)' '$(V)' -coverage .build/cover test ./*_test.v $(MODULE_DIRS)
+	'$(V)' cover --json .build/cover/report.json .build/cover
+	@set --; for file in $(COVERAGE_FILES); do \
+		path=$$(realpath -e -- "$$file") || exit 1; set -- "$$@" --expect "$$path"; \
+	done; python3 tools/check_v_coverage.py .build/cover/report.json --fail-under 75 "$$@"
 
 fmt:
 	'$(V)' fmt -verify $(FMT_TARGETS)
