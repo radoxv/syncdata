@@ -4,6 +4,7 @@ All notable changes to `radoxv/syncdata` are documented in this file.
 
 ## [Unreleased]
 
+- Add a fail-closed Linux CI gate requiring 75% line coverage per executable library source file.
 - **CI:** `make restart-check` verifies Raft log entries, votes, snapshot commit floors, and uncommitted suffix replacement across real process kills.
 
 
