@@ -19,7 +19,7 @@ VMOD_ROOT := $(CURDIR)/.build/vmodules
 VMODULES_PATH := $(VMOD_ROOT):$(shell dirname '$(CURDIR)'):$(HOME)/.vmodules
 TSAN_TESTS := clock/clock_test.v merkle/merkle_test.v syncdata_test.v replica/replica_test.v
 
-.PHONY: vmod-shim check check-imports check-docs ext-probe test fmt vet lsan tsan lint drift-check drift-gate bridge-provenance countergreen package clean
+.PHONY: vmod-shim check check-imports check-docs ext-probe restart-check test fmt vet lsan tsan lint drift-check drift-gate bridge-provenance countergreen package clean
 
 vmod-shim:
 	@mkdir -p '$(VMOD_ROOT)'
@@ -27,6 +27,9 @@ vmod-shim:
 
 check-imports:
 	python3 tools/check_imports.py
+
+restart-check: vmod-shim
+	V='$(V)' VMODULES='$(VMODULES_PATH)' python3 tools/restart_check/driver.py
 
 check-docs: vmod-shim
 	V='$(V)' VMODULES='$(VMODULES_PATH)' python3 tools/check_docs.py --check-snippets

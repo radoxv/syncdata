@@ -4,6 +4,7 @@ All notable changes to `radoxv/syncdata` are documented in this file.
 
 ## [Unreleased]
 
+- **CI:** `make restart-check` verifies Raft log entries, votes, snapshot commit floors, and uncommitted suffix replacement across real process kills.
 
 
 - **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
